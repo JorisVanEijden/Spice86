@@ -28,9 +28,9 @@ internal sealed class CfgCSharpGenerator {
         CfgGeneratorContext context = analysis.Context;
         GenerationPlan plan = GenerationPlanBuilder.Build(context);
         TransferEmitter transferEmitter = new(context);
-        CSharpAstEmitter astEmitter = new(context, transferEmitter);
+        InstructionLowerer lowerer = new(context, transferEmitter);
         CpuFaultWrapper cpuFaultWrapper = new(context, transferEmitter);
-        MethodEmitter methodEmitter = new(context, cpuFaultWrapper, astEmitter, _assemblyRenderer);
+        MethodEmitter methodEmitter = new(context, cpuFaultWrapper, lowerer, _assemblyRenderer);
 
         CSharpSourceWriter writer = new();
         EmitHeader(writer);
@@ -104,10 +104,10 @@ internal sealed class CfgCSharpGenerator {
         writer.Line();
         foreach (OverrideRegistration registration in plan.OverrideRegistrations) {
             if (registration.LoadOffset == 0) {
-                writer.Line($"DefineFunction({registration.SegmentVariable}, 0x{registration.Offset:X4}, {registration.MethodName}, name: \"{registration.BaseName}\");");
+                writer.Line($"DefineFunctionWithoutInterpreterFallback({registration.SegmentVariable}, 0x{registration.Offset:X4}, {registration.MethodName}, \"{registration.BaseName}\");");
             } else {
                 string entryName = BuildSecondaryEntryName(registration.BaseName);
-                writer.Line($"DefineFunction({registration.SegmentVariable}, 0x{registration.Offset:X4}, _ => {registration.MethodName}(0x{registration.LoadOffset:X4}), name: \"{entryName}\");");
+                writer.Line($"DefineFunctionWithoutInterpreterFallback({registration.SegmentVariable}, 0x{registration.Offset:X4}, _ => {registration.MethodName}(0x{registration.LoadOffset:X4}), \"{entryName}\");");
             }
         }
         writer.CloseBlock();
