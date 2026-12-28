@@ -7,6 +7,7 @@ using Spice86.Core.Emulator.Devices.DirectMemoryAccess;
 using Spice86.Core.Emulator.Devices.ExternalInput;
 using Spice86.Core.Emulator.Devices.Input.Joystick;
 using Spice86.Core.Emulator.Devices.Input.Keyboard;
+using Spice86.Core.Emulator.Devices.Input.Mouse;
 using Spice86.Core.Emulator.Devices.Sound;
 using Spice86.Core.Emulator.Devices.Sound.Blaster;
 using Spice86.Core.Emulator.Devices.Sound.Midi;
@@ -15,6 +16,9 @@ using Spice86.Core.Emulator.Devices.Video;
 using Spice86.Core.Emulator.InterruptHandlers.Bios;
 using Spice86.Core.Emulator.InterruptHandlers.Bios.Structures;
 using Spice86.Core.Emulator.InterruptHandlers.Common.Callback;
+using Spice86.Core.Emulator.InterruptHandlers.Common.Contracts;
+using Spice86.Core.Emulator.InterruptHandlers.Dos.Ems;
+using Spice86.Core.Emulator.InterruptHandlers.Dos.Xms;
 using Spice86.Core.Emulator.InterruptHandlers.Input.Keyboard;
 using Spice86.Core.Emulator.InterruptHandlers.Input.Mouse;
 using Spice86.Core.Emulator.InterruptHandlers.SystemClock;
@@ -24,12 +28,16 @@ using Spice86.Core.Emulator.IOPorts;
 using Spice86.Core.Emulator.Memory;
 using Spice86.Core.Emulator.OperatingSystem;
 using Spice86.Core.Emulator.VM.Breakpoint;
+using Spice86.Core.Emulator.VM.Clock;
 
 /// <summary>
 /// Centralizes many useful emulator devices and components for machine code overrides.
 /// </summary>
 public sealed class Machine : IDisposable {
     private bool _disposed;
+
+    /// <summary>True once <see cref="Dispose()"/> released the machine's devices.</summary>
+    public bool IsDisposed => _disposed;
 
     /// <summary>
     /// Memory mapped BIOS values.
@@ -95,6 +103,26 @@ public sealed class Machine : IDisposable {
     /// The interrupt vector table.
     /// </summary>
     public InterruptVectorTable InterruptVectorTable { get; }
+
+    /// <summary>
+    /// The interrupt handlers installed at startup, with their declared services and
+    /// installed stub addresses.
+    /// </summary>
+    public InstalledInterruptHandlers InstalledInterruptHandlers { get; }
+
+    /// <summary>
+    /// The observer told about the outcome of every branch probe generated code runs, or
+    /// <see langword="null"/> (the default) for none. Only generated code produced as a check build contains
+    /// probes. Set it on the emulation thread, or while the emulation is paused.
+    /// </summary>
+    public Spice86.Core.Emulator.ReverseEngineer.IBranchProbeObserver? BranchProbeObserver { get; set; }
+
+    /// <summary>
+    /// The observer told about every instruction start generated code runs, or <see langword="null"/>
+    /// (the default) for none. Only generated code produced with instruction probes contains them. Set it
+    /// on the emulation thread, or while the emulation is paused.
+    /// </summary>
+    public Spice86.Core.Emulator.ReverseEngineer.IInstructionProbeObserver? InstructionProbeObserver { get; set; }
 
     /// <summary>
     /// INT16H handler.
@@ -288,7 +316,8 @@ public sealed class Machine : IDisposable {
         IVgaFunctionality vgaFunctions,
         IPauseHandler pauseHandler,
         InputEventHub inputEventHub,
-        DeviceScheduler.DeviceScheduler emulationLoopScheduler) {
+        DeviceScheduler.DeviceScheduler emulationLoopScheduler,
+        InstalledInterruptHandlers installedInterruptHandlers) {
         BiosDataArea = biosDataArea;
         BiosEquipmentDeterminationInt11Handler = biosEquipmentDeterminationInt11Handler;
         BiosKeyboardInt9Handler = biosKeyboardInt9Handler;
@@ -330,6 +359,158 @@ public sealed class Machine : IDisposable {
         PauseHandler = pauseHandler;
         InputEventHub = inputEventHub;
         EmulationLoopScheduler = emulationLoopScheduler;
+        InstalledInterruptHandlers = installedInterruptHandlers;
+    }
+
+    /// <summary>
+    /// Captures the state of the chosen devices, so that <see cref="RestoreDeviceState"/> can put them back
+    /// later. The CPU registers and the main memory are not part of it.
+    /// </summary>
+    /// <remarks>
+    /// Covered devices: the interrupt controllers, the programmable interval timer, the VGA card (registers, DAC,
+    /// video memory planes and latches), the mouse device with the INT 33h mouse driver, the DMA controllers, the
+    /// Sound Blaster, the A20 line, the XMS and EMS drivers when DOS loaded them, the state the DOS kernel keeps
+    /// outside emulated memory, and the date and time of the emulated clock. The other devices are not covered.
+    /// <see cref="MachineDevices.DosOpenFiles"/> adds the DOS open file table. It is not in
+    /// <see cref="MachineDevices.All"/>, as it opens and closes host files.
+    /// Call this on the emulation thread between two instructions, or while the emulation is paused.
+    /// </remarks>
+    /// <param name="devices">Devices to capture.</param>
+    /// <returns>
+    /// The captured state, with a <c>null</c> member for each device left out or not present in the machine.
+    /// </returns>
+    public MachineDeviceState CaptureDeviceState(MachineDevices devices = MachineDevices.All) {
+        DualPicState? pic = null;
+        if ((devices & MachineDevices.Pic) != 0) {
+            pic = DualPic.CaptureState();
+        }
+        PitTimerState? pit = null;
+        if ((devices & MachineDevices.Pit) != 0) {
+            pit = Timer.CaptureState();
+        }
+        VgaState? vga = null;
+        if ((devices & MachineDevices.Vga) != 0) {
+            vga = VgaCard.CaptureState();
+        }
+        DosState? dos = null;
+        if ((devices & MachineDevices.Dos) != 0) {
+            dos = Dos.CaptureState();
+        }
+        DosOpenFilesState? dosOpenFiles = null;
+        if ((devices & MachineDevices.DosOpenFiles) != 0) {
+            dosOpenFiles = Dos.FileManager.CaptureOpenFiles();
+        }
+        MouseDeviceState? mouseDevice = null;
+        MouseDriverState? mouseDriver = null;
+        if ((devices & MachineDevices.Mouse) != 0) {
+            mouseDevice = MouseDevice.CaptureState();
+            mouseDriver = MouseDriver.CaptureState();
+        }
+        DmaBusState? dma = null;
+        if ((devices & MachineDevices.Dma) != 0) {
+            dma = DmaSystem.CaptureState();
+        }
+        SoundBlasterState? soundBlaster = null;
+        if ((devices & MachineDevices.SoundBlaster) != 0) {
+            soundBlaster = SoundBlaster.CaptureState();
+        }
+        A20GateState? a20Gate = null;
+        if ((devices & MachineDevices.A20Gate) != 0) {
+            a20Gate = Memory.A20Gate.CaptureState();
+        }
+        XmsState? xms = null;
+        if ((devices & MachineDevices.Xms) != 0) {
+            xms = Dos.Xms?.CaptureState();
+        }
+        EmsState? ems = null;
+        if ((devices & MachineDevices.Ems) != 0) {
+            ems = Dos.Ems?.CaptureState();
+        }
+        EmulatedClockState? clock = null;
+        if ((devices & MachineDevices.Clock) != 0) {
+            clock = RealTimeClock.Clock.CaptureState();
+        }
+        return new MachineDeviceState(pic, pit, vga, dos, mouseDevice, mouseDriver, dma, soundBlaster, a20Gate,
+            xms, ems, clock, dosOpenFiles);
+    }
+
+    /// <summary>
+    /// Restores the devices a captured state holds, and leaves the others as they are.
+    /// </summary>
+    /// <remarks>
+    /// Call this on the emulation thread between two instructions, or while the emulation is paused. On a machine
+    /// whose clock counts CPU cycles, a caller that also sets <see cref="State.Cycles"/> sets it first.
+    /// When the state holds the DOS open file table and the caller also restores host files, it follows the order
+    /// given for <see cref="DosFileManager.RestoreOpenFiles"/>. The table is restored first, so the other devices
+    /// stay as they are when a file cannot be opened.
+    /// </remarks>
+    /// <param name="state">State captured by <see cref="CaptureDeviceState"/>.</param>
+    /// <exception cref="InvalidOperationException">
+    /// The state holds an XMS or EMS driver state and this machine's DOS did not load that driver,
+    /// its DOS allocation strategy or code page is refused, or its open files cannot be restored. No device is
+    /// changed in these cases, but another problem in a state that was changed after the capture can stop the
+    /// restore partway.
+    /// </exception>
+    /// <exception cref="KeyNotFoundException">
+    /// A drive of the DOS state is not mounted. No device is changed.
+    /// </exception>
+    public void RestoreDeviceState(MachineDeviceState state) {
+        EnsureCanRestore(state);
+        // Before the devices, as it can fail because of the host, and throws before it changes the table.
+        if (state.DosOpenFiles is { } dosOpenFiles) {
+            Dos.FileManager.RestoreOpenFiles(dosOpenFiles);
+        }
+        if (state.Pic is { } pic) {
+            DualPic.RestoreState(pic);
+        }
+        if (state.Pit is { } pit) {
+            Timer.RestoreState(pit);
+        }
+        if (state.Vga is { } vga) {
+            VgaCard.RestoreState(vga);
+        }
+        if (state.Dos is { } dos) {
+            Dos.RestoreState(dos);
+        }
+        if (state.MouseDevice is { } mouseDevice) {
+            MouseDevice.RestoreState(mouseDevice);
+        }
+        if (state.MouseDriver is { } mouseDriver) {
+            MouseDriver.RestoreState(mouseDriver);
+        }
+        if (state.Dma is { } dma) {
+            DmaSystem.RestoreState(dma);
+        }
+        if (state.SoundBlaster is { } soundBlaster) {
+            SoundBlaster.RestoreState(soundBlaster);
+        }
+        if (state.A20Gate is { } a20Gate) {
+            Memory.A20Gate.RestoreState(a20Gate);
+        }
+        if (state.Xms is { } xms) {
+            Dos.Xms?.RestoreState(xms);
+        }
+        if (state.Ems is { } ems) {
+            Dos.Ems?.RestoreState(ems);
+        }
+        if (state.Clock is { } clock) {
+            RealTimeClock.Clock.RestoreState(clock);
+        }
+    }
+
+    private void EnsureCanRestore(MachineDeviceState state) {
+        if (state.Xms is not null && Dos.Xms is null) {
+            throw new InvalidOperationException("The state holds an XMS driver state and this machine has no XMS driver.");
+        }
+        if (state.Ems is not null && Dos.Ems is null) {
+            throw new InvalidOperationException("The state holds an EMS driver state and this machine has no EMS driver.");
+        }
+        if (state.Dos is { } dos) {
+            Dos.EnsureCanRestore(dos);
+        }
+        if (state.Clock is { } clock) {
+            RealTimeClock.Clock.EnsureCanRestore(clock);
+        }
     }
 
     /// <summary>

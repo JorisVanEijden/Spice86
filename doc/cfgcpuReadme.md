@@ -52,6 +52,8 @@ When self-modifying code produces multiple variants at the same address and they
 
 A `SelectorNode` is always considered live - it can't go stale because it reads memory every time.
 
+Execution breakpoints do not fire on a `SelectorNode`, only on the variant it picks, so they fire once per executed instruction. When the breakpoint changes the bytes of that instruction, the CPU runs the new instruction without firing the breakpoint again. A selector does count as one cycle, and cycle breakpoints are checked on it.
+
 ## Signatures and Fields
 
 ### Signature
@@ -86,6 +88,8 @@ The graph grows at runtime:
 2. As execution proceeds, successor edges are added between nodes.
 3. When memory no longer matches a graph node, selector nodes are injected.
 4. Separate execution contexts (see below) keep their graph segments independent.
+
+The `SpeculativeExplorer` also decodes statically-reachable successors ahead of execution so unobserved arms exist in the graph; it stops at poisoned addresses, at instructions with no static successors, at call continuations (unless seeded known-safe), and at a `00 00` instruction whose two following bytes are also zero - a zero-filled buffer is not decoded and nothing is remembered, so memory a program later fills with code still is.
 
 ## Instruction Caching
 
@@ -124,13 +128,14 @@ Link types:
 | `Normal` | Sequential or jump-target transition |
 | `CallToReturn` | Return from a call lands at the instruction after the call |
 | `CallToMisalignedReturn` | Return lands elsewhere (tail call, longjmp, etc.) |
+| `CallToRedirectedReturn` | Return consumed the call's own frame but landed elsewhere (rewritten return address) |
 | `CpuFault` | Transition caused by an exception/interrupt |
 
 How linking resolves, depending on node types:
 
 - **CfgInstruction → CfgInstruction** - look up `SuccessorsPerAddress[next.Address]`. Missing? Create the link. Present but a different object? That's a successor conflict (see below).
 - **SelectorNode → CfgInstruction** - look up `SuccessorsPerSignature[next.Signature]`. Missing? Create the link. Present but a different object? Throw.
-- **Return instruction** (`IsReturn` flag) - also links the original call instruction to the return target (`CallToReturn` or `CallToMisalignedReturn`). Only the ret→next resolution is returned; the call→next link is bookkeeping.
+- **Return instruction** (`IsReturn` flag) - also links the original call instruction to the return target (`CallToReturn` or `CallToMisalignedReturn`). Only the ret→next resolution is returned; the call→next link is bookkeeping. A return that no tracked call matches is a jump: it links no call, and its target is recorded in the instruction's `ReturnJumpTargets`. A tracked call further down does not match while its return address is still on the stack.
 
 Links are only created within the same execution context. When a hardware interrupt fires (timer, keyboard, DMA, ...), a new context starts from the interrupt handler's entry point. The graph is never threaded across that boundary, so it can be disconnected - multiple islands are normal.
 
@@ -160,6 +165,12 @@ After:   PredA → SelectorNode → Instruction1
 When an instruction becomes the current one at its address (`CurrentInstructions.SetAsCurrent`), a `MEMORY_WRITE` breakpoint is registered for every byte with a non-null signature value. Wildcard bytes don't get breakpoints - changes there are expected and don't invalidate anything.
 
 When the CPU writes to a monitored byte and the new value differs from the old, `ClearCurrentInstruction` fires: breakpoints are unregistered, the instruction is evicted from `CurrentInstructions`, and `IsLive` is set to false. The instruction stays in `PreviousInstructions`.
+
+### Changed Bytes of the Loaded Images
+
+`ChangedMemoryMap` records which bytes of the loaded program images changed after their loader finished, so generated code can treat never-modified image bytes as constants. It subscribes to `LoadedImageRegistry.ImageLoaded` and installs one `AddressSetBreakPoint` (a `BreakPointHolder` breakpoint matching a set of addresses kept in a bitmap, checked after the per-address dictionary lookup) holding every watched byte that has not changed yet; a byte is marked and leaves the set the first time a write stores a value different from the stored one, so a write outside the images, or to an already-changed byte, costs one bit test. The write paths that bypass breakpoints (`Memory.WriteRam`, `Memory.SneakilyWrite`) reach the map through `Memory.UnmonitoredWriteObserver`; the monitored indexer path must not call it, or the byte would be marked twice. The watched areas and the merged changed ranges ride along in the reload dump so a reloaded run restores the same snapshot for the generator.
+
+The per-address dictionary itself is guarded by a bitmap filter in `BreakPointHolder`: for every address below 2 MiB a bit says whether the dictionary holds that key, so the self-modifying-code breakpoints above never cost a dictionary lookup on a miss.
 
 ### Graph Reconciliation at Execution Time
 
@@ -274,6 +285,23 @@ An `ExecutionContext` tracks graph state within a single flow of control:
 - `Depth` - nesting level (0 for the main program, incremented for interrupts).
 
 `ExecutionContextManager` pushes a new context on hardware interrupts and pops it on return, keeping CFG tracking independent per nesting level. Each context records its expected return address; when execution reaches that address, the corresponding context is restored and depth decremented.
+
+### Resuming at Another Address
+
+A debugger, a tool or an override resumes at a chosen address by writing `State.IpSegmentedAddress` (or `CS` and `IP`), then resuming if the emulator is paused. It can do so:
+
+- while the emulator is paused, or between two calls to `CfgCpu.ExecuteNext`. `ExecuteNext` compares CS:IP with the value its previous call left.
+- from the action of an execution or cycle breakpoint. `ExecuteOneNode` compares CS:IP with the address of the node after the breakpoints ran.
+
+It is not supported from a memory, I/O or interrupt breakpoint, or from a device handler: these run in the middle of an instruction, which can still write CS:IP. Such code requests a pause and changes CS:IP once the emulator is paused.
+
+When CS:IP changed:
+
+- The next instruction comes from memory at the new address. The queued node does not run. When the change was made between two steps, its breakpoints do not fire either.
+- `LastExecuted`, `NodeToExecuteNextAccordingToGraph` and `CpuFault` of the current context are cleared, so no edge links the previous instruction to the new address. When no entry point leads to the new address through code that ran, it is registered as one and starts its own block, so that the CFG dump and the code generator can include it. Speculative nodes do not count: they are removed when memory changes before they run.
+- The execution context, the function call stack and the interrupt shadow stay as they are. A redirect out of an interrupt handler does not end the handler's context, also when a breakpoint on its `iret` redirects to the return address.
+- A CPU that waits in `HLT` stops waiting (`State.IsHalted` is cleared) and runs the new instruction.
+- `ExecuteNext` asks for a hardware interrupt at its end, as always. After a redirect from a breakpoint, it asks at the new address, before the new instruction runs. A redirect between two steps is not a point where the CPU asks: the new instruction runs first, whether the CPU was in `HLT` or not. The observer passed to `HardwareInterruptGate.HoldDelivery` is called at these same points, so a tool that replays interrupts gets no call between such a redirect and the new instruction.
 
 ## End-to-End Example: Self-Modifying Code
 

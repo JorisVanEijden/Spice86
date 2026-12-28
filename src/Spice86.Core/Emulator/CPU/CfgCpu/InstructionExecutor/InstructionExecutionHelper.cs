@@ -28,6 +28,7 @@ public class InstructionExecutionHelper {
     private readonly ReturnOperationsHelper _returnOperationsHelper;
     private readonly bool _failOnInvalidOpcode;
     private readonly bool _allowIvtAddress0;
+    private readonly bool _hltStopsEmulation;
     public InstructionExecutionHelper(State state,
         IMemory memory,
         IOPortDispatcher ioPortDispatcher,
@@ -36,6 +37,7 @@ public class InstructionExecutionHelper {
         ExecutionContextManager executionContextManager,
         bool failOnInvalidOpcode,
         bool allowIvtAddress0,
+        bool hltStopsEmulation,
         ILogger loggerService) {
         _loggerService = loggerService;
         State = state;
@@ -51,6 +53,7 @@ public class InstructionExecutionHelper {
         _executionContextManager = executionContextManager;
         _failOnInvalidOpcode = failOnInvalidOpcode;
         _allowIvtAddress0 = allowIvtAddress0;
+        _hltStopsEmulation = hltStopsEmulation;
         _returnOperationsHelper = new(state, Stack);
     }
     public State State { get; }
@@ -148,8 +151,7 @@ public class InstructionExecutionHelper {
                 $"Interrupt vector 0x{vectorNumber:X2} points to 0:0 (uninitialized). Use --AllowIvtAddress0 to permit this.");
         }
         SegmentedAddress expectedReturn = State.IpSegmentedAddress;
-        Stack.Push16(State.Flags.FlagRegister16);
-        Stack.PushSegmentedAddress(expectedReturn);
+        Stack.PushInterruptFrame(expectedReturn);
         State.InterruptFlag = false;
         State.IP = target.Offset;
         State.CS = target.Segment;
@@ -164,7 +166,7 @@ public class InstructionExecutionHelper {
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void HandleInterruptRet32(CfgInstruction instruction) {
-        CurrentFunctionHandler.Ret(CallType.INTERRUPT, instruction);
+        CurrentFunctionHandler.Ret(CallType.INTERRUPT32, instruction);
         _returnOperationsHelper.InterruptRet32();
     }
 
@@ -196,9 +198,17 @@ public class InstructionExecutionHelper {
         State.IP = (ushort)instruction.NextInMemoryAddress32.Offset;
     }
 
+    /// <summary>
+    /// Executes HLT. With interrupts enabled the CPU waits for the next hardware interrupt, whose return address
+    /// is the instruction after HLT. With interrupts disabled nothing can wake the CPU, so the emulation stops.
+    /// </summary>
     public void ExecuteHlt(CfgInstruction instruction) {
-        State.IsRunning = false;
         MoveIpToEndOfInstruction(instruction);
+        if (_hltStopsEmulation || !State.InterruptFlag) {
+            State.IsRunning = false;
+            return;
+        }
+        State.IsHalted = true;
     }
 
     public byte In8(ushort port) {
@@ -281,14 +291,6 @@ public class InstructionExecutionHelper {
         return (uint)BitOperations.Log2(value);
     }
 
-    /// <summary>
-    /// Sets the InterruptShadowing flag on State, preventing interrupts for one instruction cycle.
-    /// Used by instructions that load SS (e.g., LSS) to ensure SP is also updated safely.
-    /// </summary>
-    public void SetInterruptShadowing() {
-        State.InterruptShadowing = true;
-    }
-
     public void ExecuteCpuid(CfgInstruction instruction) {
         throw new CpuInvalidOpcodeException("Attempted to call CPUID, which is unsupported on CPUs < 486");
     }
@@ -302,16 +304,6 @@ public class InstructionExecutionHelper {
         CallbackHandler.Run(callbackNumber);
         if (State.IpSegmentedAddress == instruction.Address) {
             MoveIpToEndOfInstruction(instruction);
-        }
-    }
-
-    /// <summary>
-    /// Conditionally sets InterruptShadowing when interrupts are currently disabled.
-    /// Per the Intel spec, executing STI when IF=0 blocks maskable interrupts for one additional instruction cycle.
-    /// </summary>
-    public void SetInterruptShadowingIfInterruptDisabled() {
-        if (!State.InterruptFlag) {
-            State.InterruptShadowing = true;
         }
     }
 

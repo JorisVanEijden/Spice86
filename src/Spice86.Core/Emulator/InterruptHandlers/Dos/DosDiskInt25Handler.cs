@@ -3,6 +3,7 @@ namespace Spice86.Core.Emulator.InterruptHandlers.Dos;
 
 using Spice86.Core.Emulator.CPU;
 using Spice86.Core.Emulator.Devices.ExternalInput;
+using Spice86.Core.Emulator.InterruptHandlers.Common.Contracts;
 using Spice86.Shared.Emulator.Storage;
 using Spice86.Core.Emulator.Function;
 using Spice86.Core.Emulator.InterruptHandlers.Common.MemoryWriter;
@@ -38,13 +39,14 @@ public class DosDiskInt25Handler : InterruptHandler {
     /// <param name="functionHandlerProvider">Provides current call flow handler.</param>
     /// <param name="stack">The CPU stack.</param>
     /// <param name="state">The CPU registers and flags.</param>
+    /// <param name="serviceCallEvents">The service call events the handler reports its service calls to.</param>
     /// <param name="timingService">Floppy I/O timing service applied before floppy image reads.</param>
     /// <param name="loggerService">The logging service implementation.</param>
     public DosDiskInt25Handler(IMemory memory, DosDriveManager dosDriveManager,
-        IFunctionHandlerProvider functionHandlerProvider, Stack stack, State state,
+        IFunctionHandlerProvider functionHandlerProvider, Stack stack, State state, ServiceCallEvents serviceCallEvents,
         FloppyDiskTimingService timingService,
         ILogger loggerService)
-        : base(memory, functionHandlerProvider, stack, state, loggerService) {
+        : base(memory, functionHandlerProvider, stack, state, serviceCallEvents, loggerService) {
         _dosDriveManager = dosDriveManager;
         _timingService = timingService;
     }
@@ -58,25 +60,25 @@ public class DosDiskInt25Handler : InterruptHandler {
     /// </remarks>
     public override SegmentedAddress WriteAssemblyInRam(MemoryAsmWriter memoryAsmWriter) {
         SegmentedAddress handlerAddress = memoryAsmWriter.CurrentAddress;
-        memoryAsmWriter.RegisterAndWriteCallback(VectorNumber, Run);
+        memoryAsmWriter.RegisterAndWriteCallback(VectorNumber, StubServiceCallback);
         memoryAsmWriter.WriteFarRet();
         return handlerAddress;
     }
 
     /// <inheritdoc />
+    [InterruptService(Unknown = true)]
     public override void Run() {
-        AbsoluteDiskRead(true);
+        AbsoluteDiskRead();
     }
 
     /// <summary>
     /// Reads one or more sectors from a floppy or hard disk drive into memory.
     /// </summary>
-    /// <param name="calledFromVm">Whether this was invoked by the VM (carry flag must be propagated to interrupt stack).</param>
-    public void AbsoluteDiskRead(bool calledFromVm) {
+    public void AbsoluteDiskRead() {
         byte driveIndex = State.AL;
         if (driveIndex >= DosDriveManager.MaxDriveCount || !_dosDriveManager.HasDriveAtIndex(driveIndex)) {
             State.AX = ErrorInvalidDrive;
-            SetCarryFlag(true, calledFromVm);
+            SetCarryFlag(true);
             return;
         }
 
@@ -106,12 +108,12 @@ public class DosDiskInt25Handler : InterruptHandler {
                 } else if (LoggerService.IsEnabled(LogLevel.Warning)) {
                     LoggerService.LogWarning("Interrupt 25 called but not as disk detection, {DriveIndex}", driveIndex);
                 }
-                SetCarryFlag(false, calledFromVm);
+                SetCarryFlag(false);
                 State.AX = 0;
                 return;
             }
             State.AX = ErrorInvalidDrive;
-            SetCarryFlag(true, calledFromVm);
+            SetCarryFlag(true);
             return;
         }
         int bytesPerSector = geometryResult.Geometry.BytesPerSector;
@@ -125,12 +127,12 @@ public class DosDiskInt25Handler : InterruptHandler {
         FloppyTransferResult readResult = _dosDriveManager.ReadFromImage(driveIndex, byteOffset, buffer, 0, byteCount);
         if (readResult.Status != FloppyAccessStatus.Success) {
             State.AX = 0x0408;
-            SetCarryFlag(true, calledFromVm);
+            SetCarryFlag(true);
             return;
         }
 
         Memory.LoadData(bufferAddress, buffer);
-        SetCarryFlag(false, calledFromVm);
+        SetCarryFlag(false);
         State.AX = 0;
     }
 }

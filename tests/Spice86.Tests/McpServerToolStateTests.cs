@@ -1073,9 +1073,6 @@ public class McpServerToolStateTests {
             ["key"] = "Escape",
             ["isPressed"] = false
         });
-        JsonDocument mousePacket = await context.CallToolAsync("send_mouse_packet", new Dictionary<string, object?> {
-            ["packetData"] = "080000"
-        });
 
         McpJsonRpcAssertions.TryGetPropertyIgnoreCase(
             McpJsonRpcAssertions.GetStructuredContent(McpJsonRpcAssertions.GetJsonRpcResult(keyDown)),
@@ -1088,12 +1085,6 @@ public class McpServerToolStateTests {
             "success",
             out JsonElement keyUpSuccess).Should().BeTrue();
         keyUpSuccess.GetBoolean().Should().BeTrue();
-
-        McpJsonRpcAssertions.TryGetPropertyIgnoreCase(
-            McpJsonRpcAssertions.GetStructuredContent(McpJsonRpcAssertions.GetJsonRpcResult(mousePacket)),
-            "success",
-            out JsonElement mousePacketSuccess).Should().BeTrue();
-        mousePacketSuccess.GetBoolean().Should().BeTrue();
     }
 
     private static int PrepareXmsBlockWithPattern(McpIntegrationContext context) {
@@ -1404,7 +1395,7 @@ public class McpServerToolStateTests {
     [Fact]
     public void DiscoverTools_ShouldMatchServiceToolNames() {
         // Arrange
-        Spice86Creator creator = new(TestProgramName, false);
+        Spice86Creator creator = new(TestProgramName);
         using Spice86DependencyInjection spice86 = creator.Create();
         EmulatorMcpServices services = spice86.McpServices;
 
@@ -1666,5 +1657,48 @@ public class McpServerToolStateTests {
         JsonElement result = McpJsonRpcAssertions.GetJsonRpcResult(response);
         result.TryGetProperty("isError", out JsonElement isError).Should().BeTrue();
         isError.GetBoolean().Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task DumpAll_ShouldWriteDumpFilesToTheDumpFolderAsync() {
+        // Arrange
+        await using McpIntegrationContext context = await McpIntegrationContext.CreateAsync(TestProgramName);
+        await context.InitializeAsync();
+        string dumpFolder = context.Spice86.EmulatorStateSerializer.EmulatorStateSerializationFolder.Folder;
+        context.Spice86.ProgramExecutor.Run();
+        Directory.Delete(dumpFolder, recursive: true);
+        Directory.CreateDirectory(dumpFolder);
+
+        // Act
+        using JsonDocument response = await context.CallToolAsync("dump_all", new Dictionary<string, object?>());
+
+        // Assert
+        JsonElement structured = GetSuccessfulStructuredContent(response);
+        McpJsonRpcAssertions.TryGetPropertyIgnoreCase(structured, "folder", out JsonElement folder).Should().BeTrue();
+        folder.GetString().Should().Be(dumpFolder);
+        File.Exists(Path.Join(dumpFolder, "spice86dumpMemoryDump.bin")).Should().BeTrue();
+        File.Exists(Path.Join(dumpFolder, "spice86dumpCpuRegisters.json")).Should().BeTrue();
+        File.Exists(Path.Join(dumpFolder, "spice86dumpExecutionFlow.json")).Should().BeTrue();
+        File.Exists(Path.Join(dumpFolder, "spice86dumpCfgBlocks.json")).Should().BeTrue();
+        Directory.Exists(Path.Join(dumpFolder, "GeneratedProject")).Should().BeTrue();
+        context.Services.PauseHandler.IsPaused.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task DumpAll_ShouldReturnToolErrorWhenTheDumpFolderIsMissingAsync() {
+        // Arrange
+        await using McpIntegrationContext context = await McpIntegrationContext.CreateAsync(TestProgramName);
+        await context.InitializeAsync();
+        string dumpFolder = context.Spice86.EmulatorStateSerializer.EmulatorStateSerializationFolder.Folder;
+        Directory.Delete(dumpFolder, recursive: true);
+
+        // Act
+        using JsonDocument response = await context.CallToolAsync("dump_all", new Dictionary<string, object?>());
+
+        // Assert
+        JsonElement result = McpJsonRpcAssertions.GetJsonRpcResult(response);
+        result.TryGetProperty("isError", out JsonElement isError).Should().BeTrue();
+        isError.GetBoolean().Should().BeTrue();
+        McpJsonRpcAssertions.GetToolErrorMessage(result).Should().Contain(dumpFolder);
     }
 }

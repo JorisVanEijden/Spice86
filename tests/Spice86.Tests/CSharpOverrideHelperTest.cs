@@ -12,13 +12,16 @@ using Microsoft.Extensions.Logging;
 using NSubstitute;
 
 using Spice86.Core.Emulator.Function;
+using Spice86.Core.Emulator.Memory.Mmu;
 using Spice86.Core.Emulator.VM;
+using Spice86.Shared.Emulator.Keyboard;
 using Spice86.Shared.Emulator.Memory;
 
 using EmulatedCallback = Spice86.Core.Emulator.InterruptHandlers.Common.Callback.Callback;
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 
 using Xunit;
 
@@ -27,6 +30,80 @@ public class CSharpOverrideHelperTest {
     private const ushort SecondTestCallbackNumber = 0x1001;
 
     private readonly ILogger _loggerServiceMock = Substitute.For<ILogger>();
+
+    [Fact]
+    public void ChainRunningAnOverrideBelowCallStackLevelLogsNoWarning() {
+        // Arrange: the handler jumps to another override while the callee's frame is still on the
+        // stack (like a `push label; ret` inside an interrupt handler). That landing runs the
+        // override there, but it is the callee's own control flow, so only a Debug line is logged.
+        _loggerServiceMock.IsEnabled(Arg.Any<LogLevel>()).Returns(true);
+        using Spice86Creator creator = new Spice86Creator(binName: "jump2");
+        using Spice86DependencyInjection dependencyInjection = creator.Create();
+        Machine machine = dependencyInjection.Machine;
+        machine.CpuState.SS = 0x3000;
+        machine.CpuState.SP = 0x100;
+        CSharpOverrideHelper helper = CreateHelper(machine);
+        SegmentedAddress inner = new(0x2000, 0x0099);
+        int innerRan = 0;
+        FunctionInformation innerInformation =
+            new(inner, "inner", _ => { innerRan++; return helper.InterruptRet(); })
+            { ForbidsInterpreterFallback = true };
+        dependencyInjection.FunctionCatalogue.FunctionInformations[inner] = innerInformation;
+
+        // Act
+        helper.InterruptCall(0x1000, 0x0010, 0x3456, _ => () => {
+            machine.CpuState.CS = inner.Segment;
+            machine.CpuState.IP = inner.Offset;
+        });
+
+        // Assert: the chain ran the inner override, which iret'ed back to the expected return address
+        innerRan.Should().Be(1);
+        machine.CpuState.CS.Should().Be(0x1000);
+        machine.CpuState.IP.Should().Be(0x0010);
+        WarningLogCalls().Should().Be(0);
+    }
+
+    [Fact]
+    public void ChainRunningAnOverrideAtOrAboveCallStackLevelLogsOncePerPair() {
+        // Arrange: the handler consumes its frame and lands at an override that is neither the
+        // expected return nor a redirected return. The nested call is logged at Warning level, but
+        // only once per (expected return, landing) pair; the second occurrence logs at Debug.
+        _loggerServiceMock.IsEnabled(Arg.Any<LogLevel>()).Returns(true);
+        using Spice86Creator creator = new Spice86Creator(binName: "jump2");
+        using Spice86DependencyInjection dependencyInjection = creator.Create();
+        Machine machine = dependencyInjection.Machine;
+        machine.CpuState.SS = 0x3000;
+        machine.CpuState.SP = 0x100;
+        CSharpOverrideHelper helper = CreateHelper(machine);
+        SegmentedAddress landing = new(0x2000, 0x0099);
+        int landingRan = 0;
+        FunctionInformation landingInformation =
+            new(landing, "landing", _ => { landingRan++; return helper.FarJump(0x1000, 0x0010); })
+            { ForbidsInterpreterFallback = true };
+        dependencyInjection.FunctionCatalogue.FunctionInformations[landing] = landingInformation;
+
+        // Act: the same call site runs the chain twice.
+        for (int i = 0; i < 2; i++) {
+            helper.InterruptCall(0x1000, 0x0010, 0x3456, _ => () => {
+                helper.Stack.Pop16();
+                helper.Stack.Pop16();
+                helper.Stack.Pop16();
+                machine.CpuState.CS = landing.Segment;
+                machine.CpuState.IP = landing.Offset;
+            });
+        }
+
+        // Assert
+        landingRan.Should().Be(2);
+        machine.CpuState.CS.Should().Be(0x1000);
+        machine.CpuState.IP.Should().Be(0x0010);
+        WarningLogCalls().Should().Be(1);
+    }
+
+    private int WarningLogCalls() =>
+        _loggerServiceMock.ReceivedCalls().Count(call =>
+            call.GetMethodInfo().Name == nameof(ILogger.Log)
+            && (LogLevel)call.GetArguments()[0]! == LogLevel.Warning);
 
     [Fact]
     public void TestJumpReturns() {
@@ -142,13 +219,16 @@ public class CSharpOverrideHelperTest {
 
         CpuDivisionErrorException exception = new("Division by zero");
 
-        // Act
-        Action returnedAction = helper.DispatchCpuFault(exception, 0x2000, 0x0042, targets);
+        // Act - the handler is entered at 0x3456:0x0078, so that is the observed resume target
+        Action returnedAction = helper.DispatchCpuFault(exception, 0x2000, 0x0042, targets,
+            [new SegmentedAddress(0x3456, 0x0078)]);
 
-        // Assert
-        returnedAction.Should().BeSameAs(markerAction);
+        // Assert - the returned action wraps the handler's action with the resume check
         invocationCounter.Should().Be(1, "only the first matching delegate should run");
         executionCounter.Should().Be(0, "the returned action should not be executed");
+        returnedAction();
+        executionCounter.Should().Be(1, "the returned action runs the handler's action");
+        helper.State.IpSegmentedAddress.Should().Be(new SegmentedAddress(0x3456, 0x0078));
     }
 
     [Theory]
@@ -196,7 +276,7 @@ public class CSharpOverrideHelperTest {
         CpuDivisionErrorException exception = new("Division by zero");
 
         // Act & Assert
-        Action act = () => helper.DispatchCpuFault(exception, 0x2000, 0x0042, targets);
+        Action act = () => helper.DispatchCpuFault(exception, 0x2000, 0x0042, targets, []);
         act.Should().Throw<UnrecoverableException>()
             .WithMessage("*Untested CPU fault target*")
             .WithMessage("*3456:0078*")
@@ -248,9 +328,10 @@ public class CSharpOverrideHelperTest {
 
         CpuDivisionErrorException exception = new("Division by zero");
 
-        // Act 1 - IVT points to first handler
+        // Act 1 - IVT points to first handler, entered at 0x3456:0x0078
         machine.InterruptVectorTable[0] = new SegmentedAddress(0x3456, 0x0078);
-        Action returnedAction1 = helper.DispatchCpuFault(exception, 0x2000, 0x0042, targets);
+        helper.DispatchCpuFault(exception, 0x2000, 0x0042, targets,
+            [new SegmentedAddress(0x3456, 0x0078)])();
 
         // Reset CPU state for second call
         machine.CpuState.SP = 0x0100;
@@ -258,13 +339,12 @@ public class CSharpOverrideHelperTest {
         machine.CpuState.IP = 0x0042;
         machine.CpuState.InterruptFlag = true;
 
-        // Act 2 - IVT points to second handler
+        // Act 2 - IVT points to second handler, entered at 0x4567:0x0089
         machine.InterruptVectorTable[0] = new SegmentedAddress(0x4567, 0x0089);
-        Action returnedAction2 = helper.DispatchCpuFault(exception, 0x2000, 0x0042, targets);
+        helper.DispatchCpuFault(exception, 0x2000, 0x0042, targets,
+            [new SegmentedAddress(0x4567, 0x0089)])();
 
-        // Assert
-        returnedAction1.Should().BeSameAs(markerAction1);
-        returnedAction2.Should().BeSameAs(markerAction2);
+        // Assert - the IVT lookup ran per dispatch, each action running its handler's action
         invocationCounter1.Should().Be(1);
         invocationCounter2.Should().Be(1);
     }
@@ -624,6 +704,46 @@ public class CSharpOverrideHelperTest {
     }
 
     [Fact]
+    public void VerifySpeculativeRunOrFailNamesTheFirstChangedInstruction() {
+        // Arrange: a two-instruction run at F000:0010 (lengths 2 and 3). Memory matches the first
+        // signature but differs on the second, so the failure must name F000:0012, not the run entry.
+        using Spice86Creator creator = new Spice86Creator(binName: "jump2");
+        using Spice86DependencyInjection res = creator.Create();
+        Machine machine = res.Machine;
+        CSharpOverrideHelper helper = CreateHelper(machine);
+        machine.Memory.UInt8[0xF000, 0x0010] = 0xAA;
+        machine.Memory.UInt8[0xF000, 0x0011] = 0xBB;
+        machine.Memory.UInt8[0xF000, 0x0012] = 0xCC;
+        machine.Memory.UInt8[0xF000, 0x0013] = 0xDD;
+        machine.Memory.UInt8[0xF000, 0x0014] = 0x00;
+
+        // Act & Assert
+        Action act = () => helper.VerifySpeculativeRunOrFail(0xF000, 0x0010,
+            [new byte?[] { 0xAA, 0xBB }, new byte?[] { 0xCC, 0xDD, 0xEE }]);
+        act.Should().Throw<UnrecoverableException>()
+            .WithMessage("*Speculative code at F000:0012 no longer matches memory*");
+    }
+
+    [Fact]
+    public void VerifySpeculativeRunOrFailPassesWhenAllMatch() {
+        // Arrange: the same two-instruction run with every byte matching.
+        using Spice86Creator creator = new Spice86Creator(binName: "jump2");
+        using Spice86DependencyInjection res = creator.Create();
+        Machine machine = res.Machine;
+        CSharpOverrideHelper helper = CreateHelper(machine);
+        machine.Memory.UInt8[0xF000, 0x0010] = 0xAA;
+        machine.Memory.UInt8[0xF000, 0x0011] = 0xBB;
+        machine.Memory.UInt8[0xF000, 0x0012] = 0xCC;
+        machine.Memory.UInt8[0xF000, 0x0013] = 0xDD;
+        machine.Memory.UInt8[0xF000, 0x0014] = 0xEE;
+
+        // Act & Assert
+        Action act = () => helper.VerifySpeculativeRunOrFail(0xF000, 0x0010,
+            [new byte?[] { 0xAA, 0xBB }, new byte?[] { 0xCC, 0xDD, 0xEE }]);
+        act.Should().NotThrow();
+    }
+
+    [Fact]
     public void CallbackThatStopsTheMachineExits() {
         // Arrange
         using Spice86Creator creator = new Spice86Creator(binName: "jump2");
@@ -651,16 +771,92 @@ public class CSharpOverrideHelperTest {
 
         // Act
         helper.InterruptCall(0x1000, 0x0010, 0x2000, _ => {
-            helper.NearCall(0x2000, 0x0050, _ => () => {
-                machine.CpuState.CS = 0x1000;
-                machine.CpuState.IP = 0x0010;
+            helper.NearCall(0x2000, 0x0050, _ => {
+                helper.Stack.Pop16();
+                return helper.InterruptRet();
             });
-            return () => { };
+            throw new InvalidOperationException("The unwind must skip the inner continuation");
         });
 
         // Assert
         machine.CpuState.CS.Should().Be(0x1000);
         machine.CpuState.IP.Should().Be(0x0010);
+        machine.CpuState.SP.Should().Be(0x100);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OuterReturnWithFramesStillOnStackDoesNotResumeCaller(bool registered) {
+        using Spice86Creator creator = new(binName: "jump2");
+        using Spice86DependencyInjection res = creator.Create();
+        Machine machine = res.Machine;
+        machine.CpuState.SS = 0x3000;
+        machine.CpuState.SP = 0x100;
+        HardwareDispatchOverride helper = new(new Dictionary<SegmentedAddress, FunctionInformation>(),
+            machine, _loggerServiceMock, new(), observedTransfersOnly: true);
+        SegmentedAddress target = new(0x1000, 0x0010);
+        if (registered) {
+            res.FunctionCatalogue.FunctionInformations[target] = new(target, "outer", _ => helper.NearRet());
+        }
+        Action call = () => helper.NearCall(0x1000, 0x0010, _ => {
+            helper.NearCall(0x1000, 0x0050, _ => () => machine.CpuState.IP = 0x0010);
+            return helper.NearRet();
+        });
+        if (registered) {
+            call.Should().Throw<UnrecoverableException>().WithMessage("*Discovery did not observe*");
+        } else {
+            call.Should().Throw<CallStackUnwindException>();
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void OuterReturnTakesPriorityOverInnerDetourOnlyAfterUnwind(bool restoreStack) {
+        using Spice86Creator creator = new(binName: "jump2");
+        using Spice86DependencyInjection res = creator.Create();
+        Machine machine = res.Machine;
+        machine.CpuState.SS = 0x3000;
+        machine.CpuState.SP = 0x100;
+        HardwareDispatchOverride helper = new(new Dictionary<SegmentedAddress, FunctionInformation>(),
+            machine, _loggerServiceMock, new(), observedTransfersOnly: true);
+        Func<int, Action> inner = _ => {
+            if (!restoreStack) {
+                return () => machine.CpuState.IP = 0x0010;
+            }
+            helper.Stack.Pop16();
+            return helper.NearRet();
+        };
+        bool detourRan = false;
+        helper.ArmDetour(new(0x1000, 0x0050), inner, new(new(0x1000, 0x0010), _ => {
+            detourRan = true;
+            return helper.NearRet();
+        }));
+        helper.NearCall(0x1000, 0x0010, _ => {
+            helper.NearCall(0x1000, 0x0050, inner);
+            return helper.NearRet();
+        });
+        detourRan.Should().Be(!restoreStack);
+        machine.CpuState.SP.Should().Be(0x100);
+    }
+
+    [Fact]
+    public void ExecRejectsUnwindWhileChildIsCurrent() {
+        using Spice86Creator creator = new(binName: "jump2", installInterruptVectors: true);
+        using Spice86DependencyInjection res = creator.Create();
+        Machine machine = res.Machine;
+        SegmentedAddress stub = new(0x2000, 0x0050);
+        machine.InterruptVectorTable[0x21] = stub;
+        Dictionary<SegmentedAddress, FunctionInformation> overrides = new();
+        CSharpOverrideHelper helper = CreateHelper(machine, overrides);
+        overrides[stub] = new(stub, "exec", _ => () => {
+            machine.Dos.DosSwappableDataArea.CurrentProgramSegmentPrefix++;
+            helper.InterruptRet().Invoke();
+            throw new CallStackUnwindException(machine.CpuState.IpSegmentedAddress, "Child still current");
+        });
+        Action call = () => helper.ExecChild(0x1000, 0x0010, 0x21);
+        call.Should().Throw<CallStackUnwindException>().WithMessage("*Child still current*");
     }
 
     [Fact]
@@ -843,7 +1039,8 @@ public class CSharpOverrideHelperTest {
         Machine machine = dependencyInjection.Machine;
         CSharpOverrideHelper helper = CreateHelper(machine);
         bool processed = false;
-        machine.InputEventHub.PostToEmulatorThread(() => processed = true);
+        machine.InputEventHub.KeyDown += (_, _) => processed = true;
+        machine.InputEventHub.PostKeyboardEvent(new KeyboardEventArgs(PhysicalKey.A, true));
 
         // Act
         helper.CheckExternalEvents(machine.CpuState.CS, machine.CpuState.IP);
@@ -869,41 +1066,533 @@ public class CSharpOverrideHelperTest {
     }
 
     [Fact]
-    public void DefineFunctionWithoutInterpreterFallbackRegistersAnOverrideThatForbidsInterpreterFallback() {
+    public void DefineFunctionCopiesObservedTransfersOnlyIntoTheRegistration() {
         // Arrange
         using Spice86Creator creator = new(binName: "jump2");
         using Spice86DependencyInjection res = creator.Create();
         Machine machine = res.Machine;
-        CSharpOverrideHelper helper = CreateHelper(machine);
-        SegmentedAddress address = new(0x1000, 0x0010);
+        HardwareDispatchOverride observed = new(new Dictionary<SegmentedAddress, FunctionInformation>(),
+            machine, _loggerServiceMock, new Configuration { HttpApiPort = 0 }, true);
+        HardwareDispatchOverride permissive = new(new Dictionary<SegmentedAddress, FunctionInformation>(),
+            machine, _loggerServiceMock, new Configuration { HttpApiPort = 0 }, false);
+        SegmentedAddress address = new(0xF000, 0x0031);
 
-        // Act
-        helper.DefineFunctionWithoutInterpreterFallback(address.Segment, address.Offset, _ => () => { }, "generated");
-
-        // Assert: generated code owns the complete control flow of its partitions
-        helper.FunctionInformations[address].ForbidsInterpreterFallback.Should().BeTrue();
+        // Assert
+        observed.FunctionInformations[address].ForbidsInterpreterFallback.Should().BeTrue();
+        permissive.FunctionInformations[address].ForbidsInterpreterFallback.Should().BeFalse();
     }
 
     [Fact]
-    public void DefineFunctionWithoutInterpreterFallbackFailsOnAnExistingRegistration() {
+    public void DefineFunctionFailsOnAnExistingRegistration() {
         // Arrange
         using Spice86Creator creator = new(binName: "jump2");
         using Spice86DependencyInjection res = creator.Create();
         Machine machine = res.Machine;
         CSharpOverrideHelper helper = CreateHelper(machine);
         SegmentedAddress address = new(0x1000, 0x0010);
-        helper.DefineFunctionWithoutInterpreterFallback(address.Segment, address.Offset, _ => () => { }, "generated");
+        helper.DefineFunction(address.Segment, address.Offset, _ => () => { }, name: "generated");
 
         // Act
-        Action act = () => helper.DefineFunctionWithoutInterpreterFallback(address.Segment, address.Offset, _ => () => { }, "generated_again");
+        Action act = () => helper.DefineFunction(address.Segment, address.Offset, _ => () => { }, name: "generated_again");
 
         // Assert
         act.Should().Throw<UnrecoverableException>();
     }
 
-    private CSharpOverrideHelper CreateHelper(Machine machine) {
+    [Fact]
+    public void InterruptRet32PopsEipCsAndEFlags() {
+        // Arrange: a 32-bit interrupt frame is eip (dword), padded cs (dword), eflags (dword)
+        using Spice86Creator creator = new(binName: "jump2");
+        using Spice86DependencyInjection res = creator.Create();
+        Machine machine = res.Machine;
+        machine.CpuState.SS = 0x3000;
+        machine.CpuState.SP = 0x100;
+        CSharpOverrideHelper helper = CreateHelper(machine);
+        machine.Stack.Push32(0x7202);
+        machine.Stack.Push32(0x500);
+        machine.Stack.Push32(0x1234);
+
+        // Act
+        helper.InterruptRet32()();
+
+        // Assert
+        machine.CpuState.IpSegmentedAddress.Should().Be(new SegmentedAddress(0x500, 0x1234));
+        machine.CpuState.Flags.FlagRegister.Should().Be(0x7202);
+        machine.CpuState.SP.Should().Be(0x100);
+    }
+
+    [Fact]
+    public void InterruptCallReturnedElsewhere_RedirectedReturnSkipsLandingOverrideAndReturnsTrue() {
+        // Arrange: an interrupt handler that bumps the stacked return IP by one, like the 8087
+        // emulator, and an override registered at the landing address that must not run.
+        using Spice86Creator creator = new Spice86Creator(binName: "jump2");
+        using Spice86DependencyInjection res = creator.Create();
+        Machine machine = res.Machine;
+        machine.CpuState.SS = 0x3000;
+        machine.CpuState.SP = 0x0100;
+        SegmentedAddress handlerAddress = new(0x3456, 0x0078);
+        SegmentedAddress redirectedReturn = new(0x2000, 0x0101);
+        CSharpOverrideHelper? helper = null;
+        Dictionary<SegmentedAddress, FunctionInformation> overrides = new() {
+            [handlerAddress] = new FunctionInformation(handlerAddress, "handler", _ => {
+                helper!.Stack.Poke16(0, (ushort)(helper.Stack.Peek16(0) + 1));
+                return helper.InterruptRet();
+            })
+        };
+        helper = CreateHelper(machine, overrides);
+        machine.InterruptVectorTable[0x80] = handlerAddress;
+        int landingRan = 0;
+        res.FunctionCatalogue.FunctionInformations[redirectedReturn] = new FunctionInformation(redirectedReturn, "landing",
+            _ => { landingRan++; return helper.NearRet(); }) { ForbidsInterpreterFallback = true };
+
+        // Act
+        bool result = helper.InterruptCallReturnedElsewhere(0x2000, 0x0100, 0x80, [redirectedReturn]);
+
+        // Assert
+        result.Should().BeTrue();
+        landingRan.Should().Be(0, "a redirected return lands without running the override registered there");
+        helper.CS.Should().Be(redirectedReturn.Segment);
+        helper.IP.Should().Be(redirectedReturn.Offset);
+        helper.SP.Should().Be(0x0100, "the interrupt frame is fully consumed");
+    }
+
+    [Fact]
+    public void InterruptCallReturnedElsewhere_AlignedReturnReturnsFalse() {
+        // Arrange: a handler that irets without touching the stacked return address.
+        using Spice86Creator creator = new Spice86Creator(binName: "jump2");
+        using Spice86DependencyInjection res = creator.Create();
+        Machine machine = res.Machine;
+        machine.CpuState.SS = 0x3000;
+        machine.CpuState.SP = 0x0100;
+        SegmentedAddress handlerAddress = new(0x3456, 0x0078);
+        CSharpOverrideHelper? helper = null;
+        Dictionary<SegmentedAddress, FunctionInformation> overrides = new() {
+            [handlerAddress] = new FunctionInformation(handlerAddress, "handler", _ => helper!.InterruptRet())
+        };
+        helper = CreateHelper(machine, overrides);
+        machine.InterruptVectorTable[0x80] = handlerAddress;
+
+        // Act
+        bool result = helper.InterruptCallReturnedElsewhere(0x2000, 0x0100, 0x80, [new SegmentedAddress(0x2000, 0x0101)]);
+
+        // Assert
+        result.Should().BeFalse();
+        helper.CS.Should().Be(0x2000);
+        helper.IP.Should().Be(0x0100);
+    }
+
+    [Fact]
+    public void InterruptCallReturnedElsewhere_LandingBelowCallStackLevelRunsTheOverrideThere() {
+        // Arrange: a handler that leaves its interrupt frame on the stack and jumps to the listed
+        // address; the stack is below the pre-call level, so the listed address is not accepted and
+        // the override registered there runs as today's chain does.
+        using Spice86Creator creator = new Spice86Creator(binName: "jump2");
+        using Spice86DependencyInjection res = creator.Create();
+        Machine machine = res.Machine;
+        machine.CpuState.SS = 0x3000;
+        machine.CpuState.SP = 0x0100;
+        SegmentedAddress handlerAddress = new(0x3456, 0x0078);
+        SegmentedAddress landing = new(0x2000, 0x0101);
+        SegmentedAddress expectedReturn = new(0x2000, 0x0100);
+        CSharpOverrideHelper? helper = null;
+        Dictionary<SegmentedAddress, FunctionInformation> overrides = new() {
+            [handlerAddress] = new FunctionInformation(handlerAddress, "handler",
+                _ => () => {
+                    helper!.State.CS = landing.Segment;
+                    helper.State.IP = landing.Offset;
+                })
+        };
+        helper = CreateHelper(machine, overrides);
+        machine.InterruptVectorTable[0x80] = handlerAddress;
+        int landingRan = 0;
+        res.FunctionCatalogue.FunctionInformations[landing] = new FunctionInformation(landing, "landing",
+            _ => { landingRan++; return helper.FarJump(expectedReturn.Segment, expectedReturn.Offset); }) { ForbidsInterpreterFallback = true };
+
+        // Act
+        bool result = helper.InterruptCallReturnedElsewhere(0x2000, 0x0100, 0x80, [landing]);
+
+        // Assert
+        result.Should().BeFalse("the call ended at the expected return after the nested override ran");
+        landingRan.Should().Be(1, "the landing address is not accepted while the stack stays below the call level");
+    }
+
+    [Fact]
+    public void NearCallReturnedElsewhere_Ret2AboveCallStackLevelReturnsTrue() {
+        // Arrange: a callee that rewrites its stacked return IP and returns with ret 2, so the stack
+        // ends above the call level at the listed landing address.
+        using Spice86Creator creator = new Spice86Creator(binName: "jump2");
+        using Spice86DependencyInjection res = creator.Create();
+        Machine machine = res.Machine;
+        machine.CpuState.SS = 0x3000;
+        machine.CpuState.SP = 0x0100;
+        machine.CpuState.CS = 0x2000;
+        SegmentedAddress redirectedReturn = new(0x2000, 0x0101);
+        CSharpOverrideHelper helper = CreateHelper(machine);
+
+        // Act
+        bool result = helper.NearCallReturnedElsewhere(0x2000, 0x0100, _ => {
+            helper.Stack.Poke16(0, redirectedReturn.Offset);
+            return helper.NearRet(2);
+        }, [redirectedReturn]);
+
+        // Assert
+        result.Should().BeTrue();
+        helper.IP.Should().Be(redirectedReturn.Offset);
+        helper.SP.Should().Be(0x0102, "ret 2 leaves the stack above the call level");
+    }
+
+    [Fact]
+    public void InterruptCallToProgramHandler_PushesFlagsCsIpAndRunsTheHandler() {
+        // Arrange: the vector points at the program handler the generated code calls directly.
+        using Spice86Creator creator = new Spice86Creator(binName: "jump2");
+        using Spice86DependencyInjection res = creator.Create();
+        Machine machine = res.Machine;
+        machine.CpuState.SS = 0x3000;
+        machine.CpuState.SP = 0x0100;
+        machine.CpuState.InterruptFlag = true;
+        ushort originalFlags = machine.CpuState.Flags.FlagRegister16;
+        SegmentedAddress handlerAddress = new(0x3456, 0x0078);
+        machine.InterruptVectorTable[0x62] = handlerAddress;
+        CSharpOverrideHelper helper = CreateHelper(machine);
+        int handlerRan = 0;
+
+        // Act
+        helper.InterruptCall(0x2000, 0x0100, 0x62, handlerAddress.Segment, handlerAddress.Offset, _ => {
+            handlerRan++;
+            helper.SP.Should().Be(0x00FA, "the interrupt frame pushed FLAGS, CS and IP");
+            helper.Stack.Peek16(0).Should().Be(0x0100, "the stacked return IP is the expected return");
+            helper.Stack.Peek16(2).Should().Be(0x2000, "the stacked return CS is the expected return");
+            helper.Stack.Peek16(4).Should().Be(originalFlags);
+            machine.CpuState.InterruptFlag.Should().BeFalse("an int clears IF for the handler");
+            return helper.InterruptRet();
+        });
+
+        // Assert
+        handlerRan.Should().Be(1);
+        helper.CS.Should().Be(0x2000);
+        helper.IP.Should().Be(0x0100);
+        helper.SP.Should().Be(0x0100, "the interrupt frame is fully consumed");
+    }
+
+    [Fact]
+    public void InterruptCallToProgramHandler_VectorChanged_FailsAsUntested() {
+        // Arrange: the vector no longer points at the handler the generated code calls.
+        using Spice86Creator creator = new Spice86Creator(binName: "jump2");
+        using Spice86DependencyInjection res = creator.Create();
+        Machine machine = res.Machine;
+        machine.CpuState.SS = 0x3000;
+        machine.CpuState.SP = 0x0100;
+        machine.InterruptVectorTable[0x62] = new SegmentedAddress(0x9999, 0x0001);
+        CSharpOverrideHelper helper = CreateHelper(machine);
+        int handlerRan = 0;
+
+        // Act
+        Action act = () => helper.InterruptCall(0x2000, 0x0100, 0x62, 0x3456, 0x0078,
+            _ => { handlerRan++; return helper.InterruptRet(); });
+
+        // Assert
+        act.Should().Throw<UnrecoverableException>().Which.Message.Should().Contain("0x62");
+        handlerRan.Should().Be(0);
+        helper.SP.Should().Be(0x0100, "nothing was pushed");
+    }
+
+    [Fact]
+    public void TypedNearCall_MatchesUntypedCallAndRet() {
+        // Arrange: two machines with the same state; one runs the untyped call + ret pair,
+        // the other the typed call + return pair.
+        using Spice86Creator creator1 = new Spice86Creator(binName: "jump2");
+        using Spice86DependencyInjection res1 = creator1.Create();
+        Machine machine1 = res1.Machine;
+        machine1.CpuState.SS = 0x3000;
+        machine1.CpuState.SP = 0x0100;
+        machine1.CpuState.AX = 0x0005;
+        machine1.CpuState.BX = 0x0007;
+        CSharpOverrideHelper helper1 = CreateHelper(machine1);
+
+        using Spice86Creator creator2 = new Spice86Creator(binName: "jump2");
+        using Spice86DependencyInjection res2 = creator2.Create();
+        Machine machine2 = res2.Machine;
+        machine2.CpuState.SS = 0x3000;
+        machine2.CpuState.SP = 0x0100;
+        machine2.CpuState.AX = 0x0005;
+        machine2.CpuState.BX = 0x0007;
+        CSharpOverrideHelper helper2 = CreateHelper(machine2);
+
+        // Act
+        helper1.NearCall(0x2000, 0x0100, _ => {
+            helper1.AX = (ushort)(helper1.AX + helper1.BX);
+            return helper1.NearRet(4);
+        });
+        ushort returned = helper2.NearCall(0x2000, 0x0100, () => {
+            helper2.AX = (ushort)(helper2.AX + helper2.BX);
+            helper2.NearReturn(4);
+            return helper2.AX;
+        });
+
+        // Assert
+        returned.Should().Be(helper2.AX, "the typed call returns the callee's value");
+        helper2.SP.Should().Be(helper1.SP, "ret 4 / NearReturn(4) leaves the same SP");
+        helper2.CS.Should().Be(helper1.CS);
+        helper2.IP.Should().Be(helper1.IP);
+        helper2.AX.Should().Be(helper1.AX);
+        for (int offset = -2; offset >= -8; offset -= 2) {
+            helper2.Stack.Peek16(offset).Should().Be(helper1.Stack.Peek16(offset),
+                $"the pushed return frame below SP matches at {offset}");
+        }
+    }
+
+    [Fact]
+    public void TypedFarCall_MatchesUntypedCallAndRet() {
+        // Arrange
+        using Spice86Creator creator1 = new Spice86Creator(binName: "jump2");
+        using Spice86DependencyInjection res1 = creator1.Create();
+        Machine machine1 = res1.Machine;
+        machine1.CpuState.SS = 0x3000;
+        machine1.CpuState.SP = 0x0100;
+        machine1.CpuState.AX = 0x0005;
+        machine1.CpuState.BX = 0x0007;
+        CSharpOverrideHelper helper1 = CreateHelper(machine1);
+
+        using Spice86Creator creator2 = new Spice86Creator(binName: "jump2");
+        using Spice86DependencyInjection res2 = creator2.Create();
+        Machine machine2 = res2.Machine;
+        machine2.CpuState.SS = 0x3000;
+        machine2.CpuState.SP = 0x0100;
+        machine2.CpuState.AX = 0x0005;
+        machine2.CpuState.BX = 0x0007;
+        CSharpOverrideHelper helper2 = CreateHelper(machine2);
+
+        // Act
+        helper1.FarCall(0x2000, 0x0100, 0x3456, _ => {
+            helper1.AX = (ushort)(helper1.AX + helper1.BX);
+            return helper1.FarRet(2);
+        });
+        ushort returned = helper2.FarCall(0x2000, 0x0100, 0x3456, () => {
+            helper2.AX = (ushort)(helper2.AX + helper2.BX);
+            helper2.FarReturn(2);
+            return helper2.AX;
+        });
+
+        // Assert
+        returned.Should().Be(helper2.AX, "the typed call returns the callee's value");
+        helper2.SP.Should().Be(helper1.SP, "retf 2 / FarReturn(2) leaves the same SP");
+        helper2.CS.Should().Be(helper1.CS);
+        helper2.IP.Should().Be(helper1.IP);
+        helper2.AX.Should().Be(helper1.AX);
+        for (int offset = -2; offset >= -8; offset -= 2) {
+            helper2.Stack.Peek16(offset).Should().Be(helper1.Stack.Peek16(offset),
+                $"the pushed return frame below SP matches at {offset}");
+        }
+    }
+
+    [Fact]
+    public void TypedCall_ReturningElsewhere_FailsAsUntested() {
+        // Arrange: a typed callee that rewrites its stacked return address before NearReturn(0).
+        using Spice86Creator creator = new Spice86Creator(binName: "jump2");
+        using Spice86DependencyInjection res = creator.Create();
+        Machine machine = res.Machine;
+        machine.CpuState.SS = 0x3000;
+        machine.CpuState.SP = 0x0100;
+        CSharpOverrideHelper helper = CreateHelper(machine);
+
+        // Act
+        Action act = () => helper.NearCall(0x2000, 0x0100, () => {
+            helper.Stack.Poke16(0, 0x0101);
+            helper.NearReturn(0);
+        });
+
+        // Assert
+        act.Should().Throw<UnrecoverableException>().Which.Message.Should().Contain("2000:0101");
+    }
+
+    [Fact]
+    public void EntryWrapper_UntypedCallOfTypedMethod_MatchesClassicReturn() {
+        // Arrange: an untyped NearCall of the entry wrapper a typed method gets
+        // ({ AX = Typed(AX, BX); return Returned; }) must leave the same state as a classic
+        // NearRet callee, because the typed method already performed the return.
+        using Spice86Creator creator1 = new Spice86Creator(binName: "jump2");
+        using Spice86DependencyInjection res1 = creator1.Create();
+        Machine machine1 = res1.Machine;
+        machine1.CpuState.SS = 0x3000;
+        machine1.CpuState.SP = 0x0100;
+        machine1.CpuState.AX = 0x0005;
+        machine1.CpuState.BX = 0x0007;
+        CSharpOverrideHelper helper1 = CreateHelper(machine1);
+
+        using Spice86Creator creator2 = new Spice86Creator(binName: "jump2");
+        using Spice86DependencyInjection res2 = creator2.Create();
+        Machine machine2 = res2.Machine;
+        machine2.CpuState.SS = 0x3000;
+        machine2.CpuState.SP = 0x0100;
+        machine2.CpuState.AX = 0x0005;
+        machine2.CpuState.BX = 0x0007;
+        CSharpOverrideHelper helper2 = CreateHelper(machine2);
+
+        // Act
+        helper1.NearCall(0x2000, 0x0100, _ => {
+            helper1.AX = (ushort)(helper1.AX + helper1.BX);
+            return helper1.NearRet();
+        });
+        helper2.NearCall(0x2000, 0x0100, _ => {
+            helper2.AX = Typed(helper2.AX, helper2.BX, helper2);
+            return CSharpOverrideHelper.Returned;
+        });
+
+        // Assert
+        helper2.SP.Should().Be(helper1.SP);
+        helper2.CS.Should().Be(helper1.CS);
+        helper2.IP.Should().Be(helper1.IP);
+        helper2.AX.Should().Be(helper1.AX);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TypedCallLeavesTheSameCsIpConventionAsTheUntypedHelper(bool isFar) {
+        // Arrange
+        using Spice86Creator creator = new Spice86Creator(binName: "jump2");
+        using Spice86DependencyInjection dependencyInjection = creator.Create();
+        Machine machine = dependencyInjection.Machine;
+        machine.CpuState.SS = 0x3000;
+        machine.CpuState.SP = 0x100;
+        CSharpOverrideHelper helper = CreateHelper(machine);
+        ushort seenCs = 0;
+        ushort seenIp = 0;
+
+        // Act: the typed callee records the CS:IP it was entered with, then returns through the
+        // helper - which pops the pushed frame and lands CS:IP on the expected return address.
+        Func<int> typedCall = () => {
+            seenCs = machine.CpuState.CS;
+            seenIp = machine.CpuState.IP;
+            if (isFar) {
+                helper.FarReturn(0);
+            } else {
+                helper.NearReturn(0);
+            }
+            return 7;
+        };
+        int result = isFar ? helper.FarCall(0x1000, 0x0010, 0x3456, typedCall) : helper.NearCall(0x1000, 0x0010, typedCall);
+
+        // Assert: the callee runs with CS set to its segment and IP holding the expected return
+        // offset - the same convention the untyped call helpers use.
+        result.Should().Be(7);
+        seenCs.Should().Be(isFar ? (ushort)0x3456 : (ushort)0x1000);
+        seenIp.Should().Be(0x0010);
+    }
+
+    private static ushort Typed(ushort ax, ushort bx, CSharpOverrideHelper helper) {
+        ushort result = (ushort)(ax + bx);
+        helper.NearReturn(0);
+        return result;
+    }
+
+    [Fact]
+    public void SingleEntryMutualCycle_ThroughEntry_UnwindsWithoutThrowing() {
+        // Arrange
+        using Spice86Creator creator = new Spice86Creator(binName: "jump2");
+        using Spice86DependencyInjection res = creator.Create();
+        res.Machine.CpuState.SS = 0x3000;
+        res.Machine.CpuState.SP = 0x100;
+        Machine machine = res.Machine;
+        SingleEntryCycle cycle = new(new Dictionary<SegmentedAddress, FunctionInformation>(),
+            machine, _loggerServiceMock, new Configuration { HttpApiPort = 0 });
+
+        // Act
+        cycle.JumpTarget1();
+
+        // Assert
+        Assert.Equal(SingleEntryCycle.MaxNumberOfJumps, cycle.NumberOfCallsTo1);
+        Assert.Equal(SingleEntryCycle.MaxNumberOfJumps, cycle.NumberOfCallsTo2);
+    }
+
+    [Fact]
+    public void SsIndexers_ReadAndWriteWhatTheCpuStackPathAccesses() {
+        // Arrange: a 286 model gives the real-mode 386 MMU that checks segment limits
+        using Spice86Creator creator = new(new AsmFixtures.AsmRunSettings {
+            BinName = "jump2", CpuModel = Spice86.Core.Emulator.CPU.CpuModel.INTEL_80286 },
+            JitMode.InterpretedOnly, null);
+        using Spice86DependencyInjection res = creator.Create();
+        Machine machine = res.Machine;
+        machine.CpuState.SS = 0x2000;
+        CSharpOverrideHelper helper = CreateHelper(machine);
+        machine.Memory.UInt16[0x2000, (ushort)0x1000, SegmentAccessKind.Stack] = 0x4321;
+
+        // Act + Assert: reads observe the stack-kind writes, writes are seen by the stack path
+        helper.SsUInt16[0x1000].Should().Be(0x4321);
+        helper.SsUInt16[0x1000] = 0xBEEF;
+        machine.Memory.UInt16[0x2000, (ushort)0x1000, SegmentAccessKind.Stack].Should().Be(0xBEEF);
+    }
+
+    [Fact]
+    public void SsIndexers_WordAtSegmentLimitRaisesStackFault() {
+        // Arrange
+        using Spice86Creator creator = new(new AsmFixtures.AsmRunSettings {
+            BinName = "jump2", CpuModel = Spice86.Core.Emulator.CPU.CpuModel.INTEL_80286 },
+            JitMode.InterpretedOnly, null);
+        using Spice86DependencyInjection res = creator.Create();
+        Machine machine = res.Machine;
+        machine.CpuState.SS = 0x2000;
+        CSharpOverrideHelper helper = CreateHelper(machine);
+
+        // Act
+        Action ssRead = () => _ = helper.SsUInt16[0xFFFF];
+        Action dsRead = () => _ = helper.UInt16[0x2000, 0xFFFF];
+
+        // Assert: the SS-relative access faults #SS where the same offset as data faults #GP
+        ssRead.Should().Throw<CpuStackSegmentFaultException>();
+        dsRead.Should().Throw<CpuGeneralProtectionFaultException>();
+    }
+
+    /// <summary>
+    /// With <c>ObservedTransfersOnly</c> set the base <c>HardwareInterruptFunction</c> fails any
+    /// delivery as untested; without it the base keeps looking up the override registered at the
+    /// vector's target.
+    /// </summary>
+    [Fact]
+    public void HardwareInterruptFunctionHonorsObservedTransfersOnly() {
+        using Spice86Creator creator = new Spice86Creator(binName: "add");
+        using Spice86DependencyInjection dependencyInjection = creator.Create();
+        Machine machine = dependencyInjection.Machine;
+        HardwareDispatchOverride restricted = new(new Dictionary<SegmentedAddress, FunctionInformation>(),
+            machine, _loggerServiceMock, new Configuration { HttpApiPort = 0 }, true);
+        HardwareDispatchOverride permissive = new(new Dictionary<SegmentedAddress, FunctionInformation>(),
+            machine, _loggerServiceMock, new Configuration { HttpApiPort = 0 }, false);
+        SegmentedAddress handler = new(0xF000, 0x0031);
+
+        Action restrictedDispatch = () => _ = restricted.Dispatch(0x08, handler);
+        restrictedDispatch.Should().Throw<UnrecoverableException>()
+            .WithMessage("*Hardware interrupt 0x08 targets F000:0031*");
+
+        Action handlerAction = permissive.Dispatch(0x08, handler)(0);
+        permissive.HandlerCalled.Should().Be(1);
+        handlerAction.Should().NotBeNull();
+    }
+
+    [Fact]
+    public void InternalProgramChildReturningNormallyFailsAsUntested() {
+        // Arrange: a child action that completes without a ProcessTerminatedException leaves the
+        // parent with no continuation; the helper must fail instead of stopping silently.
+        using Spice86Creator creator = new Spice86Creator(binName: "jump2");
+        using Spice86DependencyInjection dependencyInjection = creator.Create();
+        Machine machine = dependencyInjection.Machine;
+        CSharpOverrideHelper helper = CreateHelper(machine);
+        int continuationRan = 0;
+        Action dispatch = helper.RunInternalProgramChild(0x1000, 0x0010,
+            _ => () => { },
+            _ => () => { continuationRan++; });
+
+        // Act + Assert
+        Action invoke = () => dispatch();
+        invoke.Should().Throw<UnrecoverableException>().WithMessage("*returned normally*");
+        continuationRan.Should().Be(0);
+    }
+
+    private CSharpOverrideHelper CreateHelper(Machine machine) =>
+        CreateHelper(machine, new Dictionary<SegmentedAddress, FunctionInformation>());
+
+    private CSharpOverrideHelper CreateHelper(Machine machine, IDictionary<SegmentedAddress, FunctionInformation> functionInformations) {
         return new CSharpOverrideHelper(
-            new Dictionary<SegmentedAddress, FunctionInformation>(),
+            functionInformations,
             machine,
             _loggerServiceMock,
             new Configuration { HttpApiPort = 0 });
@@ -926,8 +1615,34 @@ public class CSharpOverrideHelperTest {
     }
 }
 
+class HardwareDispatchOverride : CSharpOverrideHelper {
+    private readonly bool _observedTransfersOnly;
+
+    public HardwareDispatchOverride(IDictionary<SegmentedAddress, FunctionInformation> functionInformations,
+        Machine machine, ILogger loggerService, Configuration configuration, bool observedTransfersOnly)
+        : base(functionInformations, machine, loggerService, configuration) {
+        _observedTransfersOnly = observedTransfersOnly;
+        DefineFunction(0xF000, 0x0031, Handler_F000_0031_F0031);
+    }
+
+    public int HandlerCalled { get; private set; }
+
+    protected override bool ObservedTransfersOnly => _observedTransfersOnly;
+
+    public void ArmDetour(SegmentedAddress expectedReturn, Func<int, Action> callee, DetourBeforeReturn detour) =>
+        DefineDetoursBeforeReturn(expectedReturn, [callee], detour);
+
+    public Func<int, Action> Dispatch(byte vectorNumber, SegmentedAddress target) =>
+        HardwareInterruptFunction(vectorNumber, target);
+
+    public Action Handler_F000_0031_F0031(int loadOffset) {
+        HandlerCalled++;
+        return InterruptRet();
+    }
+}
+
 class RecursiveJumps : CSharpOverrideHelper {
-    public static int MaxNumberOfJumps = 1;
+    public const int MaxNumberOfJumps = 1;
     public int NumberOfCallsTo1 { get; set; }
     public int NumberOfCallsTo2 { get; set; }
 
@@ -963,7 +1678,7 @@ class RecursiveJumps : CSharpOverrideHelper {
 }
 
 class DeepRecursiveJumps : CSharpOverrideHelper {
-    public static int MaxNumberOfJumps = 2;
+    public const int MaxNumberOfJumps = 2;
     public int NumberOfCallsTo1 { get; set; }
     public int NumberOfCallsTo2 { get; set; }
 
@@ -998,13 +1713,51 @@ class DeepRecursiveJumps : CSharpOverrideHelper {
     }
 }
 
+class SingleEntryCycle : CSharpOverrideHelper {
+    public const int MaxNumberOfJumps = 2;
+    private readonly Func<int, Action> _jumpTarget1Entry;
+    private readonly Func<int, Action> _jumpTarget2Entry;
+    public int NumberOfCallsTo1 { get; set; }
+    public int NumberOfCallsTo2 { get; set; }
+
+    public SingleEntryCycle(IDictionary<SegmentedAddress, FunctionInformation> functionInformations,
+        Machine machine, ILogger loggerService, Configuration configuration) : base(functionInformations, machine, loggerService, new()) {
+        _jumpTarget1Entry = _ => JumpTarget1();
+        _jumpTarget2Entry = _ => JumpTarget2();
+    }
+
+    public Action JumpTarget1() {
+    entrydispatcher:
+        NumberOfCallsTo1++;
+        if (JumpDispatcher.Jump(_jumpTarget2Entry, 0)) {
+            goto entrydispatcher;
+        }
+
+        return JumpDispatcher.RequiredJumpAsmReturn;
+    }
+
+    public Action JumpTarget2() {
+    entrydispatcher:
+        NumberOfCallsTo2++;
+        if (NumberOfCallsTo2 == MaxNumberOfJumps) {
+            return NearRet();
+        }
+
+        if (JumpDispatcher.Jump(_jumpTarget1Entry, 0)) {
+            goto entrydispatcher;
+        }
+
+        return JumpDispatcher.RequiredJumpAsmReturn;
+    }
+}
+
 class SimpleCallsJumpsOverrideSupplier : IOverrideSupplier {
     public IDictionary<SegmentedAddress, FunctionInformation> GenerateFunctionInformations(
         ILogger loggerService,
         Configuration configuration,
         ushort programStartSegment,
         Machine machine) {
-        return new SimpleCallsJumps(new Dictionary<SegmentedAddress, FunctionInformation>(), machine, loggerService, configuration).FunctionInformations;
+        return SimpleCallsJumps.Create(new Dictionary<SegmentedAddress, FunctionInformation>(), machine, loggerService, configuration).FunctionInformations;
     }
 }
 
@@ -1018,12 +1771,18 @@ class SimpleCallsJumps : CSharpOverrideHelper {
 
     public SimpleCallsJumps(IDictionary<SegmentedAddress, FunctionInformation> functionInformations,
         Machine machine, ILogger loggerService, Configuration configuration) : base(functionInformations, machine, loggerService, configuration) {
-        CurrentInstance = this;
         // this is the real entry point but other functions are fictional.
         // This is a synthetic test for control flow with stack modification where the whole program is overridden
         DefineFunction(0xF000, 0xFFF0, Entry_F000_FFF0_FFFF0);
         DefineFunction(0, 0x200, Far_callee1_from_stack_0000_0200_00200);
         DefineFunction(0, 0x300, Far_callee2_from_stack_0000_0300_00300);
+    }
+
+    public static SimpleCallsJumps Create(IDictionary<SegmentedAddress, FunctionInformation> functionInformations,
+        Machine machine, ILogger loggerService, Configuration configuration) {
+        SimpleCallsJumps created = new(functionInformations, machine, loggerService, configuration);
+        CurrentInstance = created;
+        return created;
     }
 
     // bios entry point
@@ -1078,7 +1837,7 @@ class VariousOverrideSupplier : IOverrideSupplier {
         Configuration configuration,
         ushort programStartSegment,
         Machine machine) {
-        return new VariousOverrides(new Dictionary<SegmentedAddress, FunctionInformation>(), machine, loggerService, configuration).FunctionInformations;
+        return VariousOverrides.Create(new Dictionary<SegmentedAddress, FunctionInformation>(), machine, loggerService, configuration).FunctionInformations;
     }
 }
 
@@ -1092,13 +1851,19 @@ class VariousOverrides : CSharpOverrideHelper {
 
     public VariousOverrides(IDictionary<SegmentedAddress, FunctionInformation> functionInformations,
         Machine machine, ILogger loggerService, Configuration configuration) : base(functionInformations, machine, loggerService, configuration) {
-        CurrentInstance = this;
         // those are actual functions called by actual assembly code
         DefineFunction(0xF000, 0x0000, FirstFunction_F000_0000_F0000);
         DefineFunction(0xF000, 0x1290, SecondFunction_F000_1290_F1290);
         DefineFunction(0xE342, 0xEBE0, ThirdFunction_E342_EBE0_F2000);
         OverrideInstruction(0xF000, 0xFFF0, FirstInstructionOverriden);
         DoOnTopOfInstruction(0xF000, 0xFFF3, FirstDoOnTopOfInstruction);
+    }
+
+    public static VariousOverrides Create(IDictionary<SegmentedAddress, FunctionInformation> functionInformations,
+        Machine machine, ILogger loggerService, Configuration configuration) {
+        VariousOverrides created = new(functionInformations, machine, loggerService, configuration);
+        CurrentInstance = created;
+        return created;
     }
 
     public Action FirstInstructionOverriden() {

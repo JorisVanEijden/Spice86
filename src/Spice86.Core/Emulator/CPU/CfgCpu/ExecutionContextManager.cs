@@ -9,8 +9,10 @@ using Spice86.Core.Emulator.CPU.CfgCpu.Feeder;
 using Spice86.Core.Emulator.CPU.CfgCpu.Linker;
 using Spice86.Core.Emulator.CPU.CfgCpu.Logging;
 using Spice86.Core.Emulator.CPU.CfgCpu.ParsedInstruction;
+using Spice86.Core.Emulator.CPU.InterruptDelivery;
 using Spice86.Core.Emulator.Function;
 using Spice86.Core.Emulator.Memory;
+using Spice86.Core.Emulator.ReverseEngineer.Graph;
 using Spice86.Shared.Emulator.Memory;
 using Spice86.Shared.Utils;
 
@@ -61,6 +63,12 @@ public class ExecutionContextManager : InstructionReplacer, IClearable {
     /// </summary>
     public Dictionary<SegmentedAddress, ISet<CfgInstruction>> ExecutionContextEntryPoints { get; } = new();
 
+    /// <summary>The distinct (vector, handler) pairs of the hardware interrupts delivered during the run, in the
+    /// interpreter and in generated code, filled from <see cref="HardwareInterruptGate.InterruptDelivered" /> and saved
+    /// with the CFG dump: a program can re-hook a vector, so a vector's delivery targets are not recoverable from the
+    /// final IVT alone.</summary>
+    public HashSet<(byte Vector, SegmentedAddress Target)> HardwareInterruptDeliveries { get; } = new();
+
     public ExecutionContext CurrentExecutionContext { get; private set; }
 
     /// <summary>
@@ -77,6 +85,13 @@ public class ExecutionContextManager : InstructionReplacer, IClearable {
 
     private ExecutionContext NewExecutionContext(SegmentedAddress entryPoint) {
         return new(entryPoint, CurrentDepth, new(_memory, _state, _functionCatalogue, _useCodeOverride, _loggerService));
+    }
+
+    /// <summary>
+    /// Opens the execution context a delivered hardware interrupt's handler runs in.
+    /// </summary>
+    public void SignalHardwareInterrupt(SegmentedAddress target, SegmentedAddress expectedReturn) {
+        SignalNewExecutionContext(target, expectedReturn);
     }
 
     public void SignalNewExecutionContext(SegmentedAddress entryAddress, SegmentedAddress expectedReturnAddress) {
@@ -133,32 +148,32 @@ public class ExecutionContextManager : InstructionReplacer, IClearable {
     /// the graph exporter and the function partitioner. Used to seed emulator-installed hardware
     /// interrupt handlers: these fire on external events with nondeterministic timing and may never be
     /// reached from the program's observed entry points during discovery, yet must still become
-    /// generated overrides so generated code can service the interrupt.
+    /// generated overrides so generated code can service the interrupt. Also used for the target of a CS:IP
+    /// change from outside the CPU, when no code that ran leads to it. The node becomes the first of its block.
     /// </summary>
-    /// <param name="node">The handler entry instruction to register.</param>
+    /// <param name="node">The entry instruction to register.</param>
     public void RegisterEntryPoint(CfgInstruction node) {
         if (!ExecutionContextEntryPoints.TryGetValue(node.Address, out ISet<CfgInstruction>? nodes)) {
             nodes = new HashSet<CfgInstruction>();
             ExecutionContextEntryPoints.Add(node.Address, nodes);
         }
         nodes.Add(node);
+        _cfgNodeFeeder.StartBlockAt(node);
     }
 
     /// <summary>
-    /// Seeds the given known-safe handler entry addresses for speculative exploration and registers
-    /// each decoded handler entry node as a CFG entry point. No-op per handler when speculative
-    /// exploration is disabled (no seeded node is produced).
+    /// Whether <paramref name="node"/> is an entry point or can be reached from one through code that ran.
+    /// Predecessors alone do not tell: those of a loop can all be in the loop itself. Speculative nodes do not count:
+    /// they disappear when memory changes before they run.
     /// </summary>
-    /// <param name="handlerAddresses">Entry addresses of emulator-installed interrupt handlers.</param>
-    public void SeedKnownSafeHandlersAndRegisterEntryPoints(IReadOnlyList<SegmentedAddress> handlerAddresses) {
-        _cfgNodeFeeder.SeedKnownSafeHandlers(handlerAddresses);
-        foreach (CfgInstruction entryNode in handlerAddresses
-            .Select(handlerAddress => _cfgNodeFeeder.NodeIndex.GetAtAddress(handlerAddress)
-                .FirstOrDefault(node => node.ContainingBlock is not null))
-            .OfType<CfgInstruction>()) {
-            RegisterEntryPoint(entryNode);
-        }
-    }
+    internal bool IsReachableFromEntryPoint(CfgInstruction node) =>
+        BreadthFirstSearch.Enumerate<ICfgNode>(node, reached => reached.Predecessors.Where(predecessor => !predecessor.IsSpeculative))
+            .Any(IsEntryPoint);
+
+    private bool IsEntryPoint(ICfgNode node) =>
+        node is CfgInstruction instruction
+        && ExecutionContextEntryPoints.TryGetValue(instruction.Address, out ISet<CfgInstruction>? nodes)
+        && nodes.Contains(instruction);
 
     public override void ReplaceInstruction(CfgInstruction oldInstruction, CfgInstruction newInstruction) {
         if (ExecutionContextEntryPoints.TryGetValue(newInstruction.Address, out ISet<CfgInstruction>? entriesAtAddress)
@@ -201,6 +216,7 @@ public class ExecutionContextManager : InstructionReplacer, IClearable {
         _executionContextReturns.Clear();
         _functionCatalogue.Clear();
         ExecutionContextEntryPoints.Clear();
+        HardwareInterruptDeliveries.Clear();
         CurrentDepth = 0;
         CurrentExecutionContext = NewExecutionContext(SegmentedAddress.ZERO);
         ExecutingNode = null;

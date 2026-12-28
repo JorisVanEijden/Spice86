@@ -11,10 +11,18 @@ using Spice86.Shared.Emulator.Memory;
 public sealed class DosSwappableDataArea : MemoryBasedDataStructure {
     public const ushort BaseSegment = 0xB2;
 
+    /// <summary>The size of the emulated swappable data area.</summary>
+    public const ushort Size = 0x1A;
+
     /// <summary>
     /// The offset in bytes where the InDOS flag is located.
     /// </summary>
     public const int InDosFlagOffset = 0x01;
+
+    /// <summary>
+    /// Offset of the return code of the last terminated process (AL = code, AH = termination type).
+    /// </summary>
+    public const int ReturnCodeOffset = 0x14;
 
     public DosSwappableDataArea(IByteReaderWriter byteReaderWriter, uint baseAddress) : base(byteReaderWriter, baseAddress) {
     }
@@ -105,8 +113,8 @@ public sealed class DosSwappableDataArea : MemoryBasedDataStructure {
     /// Gets or sets the return code from the last process termination.
     /// </summary>
     public ushort ReturnCode {
-        get => UInt16[0x14];
-        set => UInt16[0x14] = value;
+        get => UInt16[ReturnCodeOffset];
+        set => UInt16[ReturnCodeOffset] = value;
     }
 
     /// <summary>

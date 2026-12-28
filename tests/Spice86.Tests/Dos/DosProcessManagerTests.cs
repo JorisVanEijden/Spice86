@@ -14,12 +14,17 @@ using Spice86.Core.Emulator.Memory.Indexable;
 using Spice86.Core.Emulator.Memory.Mmu;
 using Spice86.Core.Emulator.InterruptHandlers.Bios.Structures;
 using Spice86.Core.Emulator.InterruptHandlers.VGA;
+using Spice86.Core.Emulator.LoadableFile;
+using Spice86.Core.Emulator.LoadableFile.Dos;
+using Spice86.Core.Emulator.Memory.ReaderWriter;
 using Spice86.Core.Emulator.OperatingSystem;
 using Spice86.Core.Emulator.OperatingSystem.Batch;
 using Spice86.Core.Emulator.OperatingSystem.Devices;
 using Spice86.Core.Emulator.OperatingSystem.Enums;
 using Spice86.Core.Emulator.OperatingSystem.Structures;
+using Spice86.Core.Emulator.ReverseEngineer;
 using Spice86.Core.Emulator.IOPorts;
+using Spice86.Core.Emulator.VM.Clock;
 using Spice86.Core.Emulator.VM.Breakpoint;
 using Spice86.Core.Emulator.VM;
 using Spice86.Shared.Emulator.Memory;
@@ -48,6 +53,10 @@ public class DosProcessManagerTests {
         rootPsp.CurrentSize.Should().Be(
             (ushort)(DosProcessManager.CommandComSegment + DosProgramSegmentPrefix.PspSizeInParagraphs));
         rootPsp.EnvironmentTableSegment.Should().Be((ushort)(DosProcessManager.CommandComSegment + 8));
+
+        EnvironmentBlockInfo environment = ReadEnvironmentBlockInfo(context.Memory, rootPsp.EnvironmentTableSegment);
+        environment.AdditionalStringCount.Should().Be(AdditionalEnvironmentStringsCount);
+        environment.ProgramPath.Should().Be(@"C:\COMMAND.COM");
     }
 
     [Fact]
@@ -68,7 +77,7 @@ public class DosProcessManagerTests {
         rootPsp.NNFlags = 0xABCD;
 
         using TempFile tempFile = new("DosProcessManagerTests");
-        string comFilePath = CreateFileFromResource(tempFile, "load_child.com", "nop_sled_ret_1.com");
+        string comFilePath = AddFileToZDrive(context, CreateFileFromResource(tempFile, "load_child.com", "nop_sled_ret_1.com"));
         DosExecParameterBlock parameterBlock = CreateParameterBlock();
 
         DosExecResult result = context.ProcessManager.LoadOrLoadAndExecute(
@@ -96,7 +105,7 @@ public class DosProcessManagerTests {
         context.State.SP = 0x00FE;
 
         using TempFile tempFile = new("DosProcessManagerTests");
-        string comFilePath = CreateFileFromResource(tempFile, "program.com", "nop_sled_ret_1.com");
+        string comFilePath = AddFileToZDrive(context, CreateFileFromResource(tempFile, "program.com", "nop_sled_ret_1.com"));
         DosExecParameterBlock parameterBlock = CreateParameterBlock();
 
         DosExecResult result = context.ProcessManager.LoadOrLoadAndExecute(
@@ -116,7 +125,7 @@ public class DosProcessManagerTests {
         context.ProcessManager.CreateRootCommandComPsp();
 
         using TempFile tempFile = new("DosProcessManagerTests");
-        string comFilePath = CreateFileFromResource(tempFile, "program.com", "nop_sled_ret_1.com");
+        string comFilePath = AddFileToZDrive(context, CreateFileFromResource(tempFile, "program.com", "nop_sled_ret_1.com"));
         DosExecParameterBlock parameterBlock = CreateParameterBlock();
         DosExecResult parentExec = context.ProcessManager.LoadOrLoadAndExecute(
             comFilePath,
@@ -169,7 +178,7 @@ public class DosProcessManagerTests {
         context.ProcessManager.CreateRootCommandComPsp();
 
         using TempFile tempFile = new("DosProcessManagerTests");
-        string comFilePath = CreateFileFromResource(tempFile, "program.com", "nop_sled_ret_200.com");
+        string comFilePath = AddFileToZDrive(context, CreateFileFromResource(tempFile, "program.com", "nop_sled_ret_200.com"));
         DosExecParameterBlock parameterBlock = CreateParameterBlock();
 
         DosExecResult execResult = context.ProcessManager.LoadOrLoadAndExecute(
@@ -210,7 +219,7 @@ public class DosProcessManagerTests {
         context.ProcessManager.CreateRootCommandComPsp();
 
         using TempFile tempFile = new("DosProcessManagerTests");
-        string comFilePath = CreateFileFromResource(tempFile, "program.com", "nop_sled_ret_200.com");
+        string comFilePath = AddFileToZDrive(context, CreateFileFromResource(tempFile, "program.com", "nop_sled_ret_200.com"));
         DosExecParameterBlock parameterBlock = CreateParameterBlock();
 
         DosExecResult execResult = context.ProcessManager.LoadOrLoadAndExecute(
@@ -243,7 +252,10 @@ public class DosProcessManagerTests {
 
     [Fact]
     public void LoadAndExecute_Com_ClonesEnvironmentWithinDosLimits() {
-        DosProcessManagerTestContext context = CreateContext();
+        // The parent environment block holds MaximumEnvironmentScanLength bytes, so the context
+        // starts below 1 MB: with the default entry point the block would sit at the top of
+        // memory and the A20-off wrap would alias its tail over the swappable data area.
+        DosProcessManagerTestContext context = CreateContext(programEntryPointSegment: 0x8000);
         context.ProcessManager.CreateRootCommandComPsp();
 
         DosProgramSegmentPrefix rootPsp = GetRootPsp(context);
@@ -259,9 +271,9 @@ public class DosProcessManagerTests {
         rootPsp.EnvironmentTableSegment = envBlock.DataBlockSegment;
 
         using TempFile tempFile = new("DosProcessManagerTests");
-        string comFilePath = CreateFileFromResource(tempFile, "program.com", "nop_sled_ret_1.com");
+        string comFilePath = AddFileToZDrive(context, CreateFileFromResource(tempFile, "program.com", "nop_sled_ret_1.com"));
         DosExecParameterBlock parameterBlock = CreateParameterBlock();
-        string expectedDosFileName = Path.GetFileName(comFilePath).ToUpperInvariant();
+        string expectedDosFileName = comFilePath.Substring(comFilePath.LastIndexOf('\\') + 1).ToUpperInvariant();
 
         DosExecResult execResult = context.ProcessManager.LoadOrLoadAndExecute(
             comFilePath,
@@ -275,10 +287,103 @@ public class DosProcessManagerTests {
         ushort childSegment = context.CurrentPspSegment;
         DosProgramSegmentPrefix childPsp = new(context.Memory, MemoryUtils.ToPhysicalAddress(childSegment, 0));
 
+        byte[] firstEntry = context.Memory.ReadRam(11, MemoryUtils.ToPhysicalAddress(childPsp.EnvironmentTableSegment, 0));
+        Encoding.ASCII.GetString(firstEntry).Should().Be("VAR0=VALUE0");
+
         EnvironmentBlockInfo environmentInfo = ReadEnvironmentBlockInfo(context.Memory, childPsp.EnvironmentTableSegment);
-        environmentInfo.TotalLength.Should().BeLessThanOrEqualTo(DosProcessManager.MaximumEnvironmentScanLength);
+        environmentInfo.TotalLength.Should().Be(largeEnvironment.Length + 2 + environmentInfo.ProgramPath.Length + 1);
         environmentInfo.AdditionalStringCount.Should().Be(AdditionalEnvironmentStringsCount);
         environmentInfo.ProgramPath.Should().EndWith(expectedDosFileName);
+    }
+
+    [Fact]
+    public void LoadAndExecute_Com_ChildEnvironmentProgramPathKeepsExecutableDirectory() {
+        DosProcessManagerTestContext context = CreateContext();
+        context.ProcessManager.CreateRootCommandComPsp();
+
+        using TempFile tempFile = new("DosProcessManagerTests");
+        string hostPath = CreateFileFromResource(tempFile, "program.com", "nop_sled_ret_1.com");
+        context.ZDrive.AddFile(@"SUB\PROGRAM.COM", File.ReadAllBytes(hostPath));
+
+        DosExecParameterBlock parameterBlock = CreateParameterBlock();
+        DosExecResult execResult = context.ProcessManager.LoadOrLoadAndExecute(
+            @"Z:\SUB\PROGRAM.COM",
+            parameterBlock,
+            string.Empty,
+            DosExecLoadType.LoadOnly,
+            environmentSegment: 0);
+
+        execResult.Success.Should().BeTrue();
+        DosProgramSegmentPrefix childPsp = new(context.Memory, MemoryUtils.ToPhysicalAddress(execResult.InitialCS, 0));
+        EnvironmentBlockInfo environment = ReadEnvironmentBlockInfo(context.Memory, childPsp.EnvironmentTableSegment);
+        environment.ProgramPath.Should().Be(@"Z:\SUB\PROGRAM.COM");
+    }
+
+    [Fact]
+    public void LoadAndExecute_Com_ExplicitEnvironmentWithLateTerminatorKeepsSuppliedVariables() {
+        // Arrange
+        DosProcessManagerTestContext context = CreateContext();
+        context.ProcessManager.CreateRootCommandComPsp();
+
+        byte[] environment = BuildLargeEnvironmentBytes(DosProcessManager.MaximumEnvironmentScanLength - 2);
+        ushort paragraphsNeeded = (ushort)Math.Max(1, (environment.Length + 15) / 16);
+        DosMemoryControlBlock suppliedEnvBlock = context.MemoryManager.AllocateMemoryBlock(paragraphsNeeded)
+            ?? throw new InvalidOperationException("Unable to allocate the supplied environment block.");
+        context.Memory.LoadData(MemoryUtils.ToPhysicalAddress(suppliedEnvBlock.DataBlockSegment, 0), environment);
+
+        using TempFile tempFile = new("DosProcessManagerTests");
+        string comFilePath = AddFileToZDrive(context, CreateFileFromResource(tempFile, "program.com", "nop_sled_ret_1.com"));
+        DosExecParameterBlock parameterBlock = CreateParameterBlock();
+
+        // Act
+        DosExecResult execResult = context.ProcessManager.LoadOrLoadAndExecute(
+            comFilePath,
+            parameterBlock,
+            string.Empty,
+            DosExecLoadType.LoadOnly,
+            environmentSegment: suppliedEnvBlock.DataBlockSegment);
+
+        // Assert
+        execResult.Success.Should().BeTrue();
+        DosProgramSegmentPrefix childPsp = new(context.Memory, MemoryUtils.ToPhysicalAddress(execResult.InitialCS, 0));
+        childPsp.EnvironmentTableSegment.Should().NotBe(suppliedEnvBlock.DataBlockSegment);
+
+        byte[] firstEntry = context.Memory.ReadRam(11, MemoryUtils.ToPhysicalAddress(childPsp.EnvironmentTableSegment, 0));
+        Encoding.ASCII.GetString(firstEntry).Should().Be("VAR0=VALUE0");
+
+        EnvironmentBlockInfo environmentInfo = ReadEnvironmentBlockInfo(context.Memory, childPsp.EnvironmentTableSegment);
+        environmentInfo.TotalLength.Should().Be(environment.Length + 2 + environmentInfo.ProgramPath.Length + 1);
+        environmentInfo.ProgramPath.Should().EndWith("PROGRAM.COM");
+    }
+
+    [Fact]
+    public void LoadAndExecute_Com_ExplicitEnvironmentWithoutTerminatorFailsTheExec() {
+        // Arrange
+        DosProcessManagerTestContext context = CreateContext();
+        context.ProcessManager.CreateRootCommandComPsp();
+
+        byte[] environment = new byte[DosProcessManager.MaximumEnvironmentScanLength];
+        Array.Fill(environment, (byte)'A');
+        ushort paragraphsNeeded = (ushort)Math.Max(1, (environment.Length + 15) / 16);
+        DosMemoryControlBlock suppliedEnvBlock = context.MemoryManager.AllocateMemoryBlock(paragraphsNeeded)
+            ?? throw new InvalidOperationException("Unable to allocate the supplied environment block.");
+        context.Memory.LoadData(MemoryUtils.ToPhysicalAddress(suppliedEnvBlock.DataBlockSegment, 0), environment);
+
+        using TempFile tempFile = new("DosProcessManagerTests");
+        string comFilePath = AddFileToZDrive(context, CreateFileFromResource(tempFile, "program.com", "nop_sled_ret_1.com"));
+        DosExecParameterBlock parameterBlock = CreateParameterBlock();
+
+        // Act
+        DosExecResult execResult = context.ProcessManager.LoadOrLoadAndExecute(
+            comFilePath,
+            parameterBlock,
+            string.Empty,
+            DosExecLoadType.LoadOnly,
+            environmentSegment: suppliedEnvBlock.DataBlockSegment);
+
+        // Assert
+        execResult.Success.Should().BeFalse();
+        context.Registry.Images.Should().BeEmpty();
     }
 
     [Fact]
@@ -292,7 +397,7 @@ public class DosProcessManagerTests {
         context.State.DI = 0xFFFF;
 
         using TempFile tempFile = new("DosProcessManagerTests");
-        string exeFilePath = CreateFileFromResource(tempFile, "program.exe", "exe_image_0_ffff.bin");
+        string exeFilePath = AddFileToZDrive(context, CreateFileFromResource(tempFile, "program.exe", "exe_image_0_ffff.bin"));
         DosExecParameterBlock parameterBlock = CreateParameterBlock();
 
         DosExecResult execResult = context.ProcessManager.LoadOrLoadAndExecute(
@@ -351,8 +456,9 @@ public class DosProcessManagerTests {
         const ushort requiredMinAlloc = (ushort)(desiredMinimumParagraphs - (DosProgramSegmentPrefix.PspSizeInParagraphs + programParagraphsFromHeader));
 
         using TempFile tempFile = new("DosProcessManagerTests");
-        string exeFilePath = CreateFileFromResource(tempFile, "program.exe", "exe_image_9fd4_9fd4.bin");
-        byte[] exeImage = File.ReadAllBytes(exeFilePath);
+        string exeHostPath = CreateFileFromResource(tempFile, "program.exe", "exe_image_9fd4_9fd4.bin");
+        byte[] exeImage = File.ReadAllBytes(exeHostPath);
+        string exeFilePath = AddFileToZDrive(context, exeHostPath);
         BinaryPrimitives.ReadUInt16LittleEndian(exeImage.AsSpan(0x0A)).Should().Be(requiredMinAlloc,
             "the min extra paragraphs of exe_image_9fd4_9fd4.bin must match the 640 KB requirement");
         BinaryPrimitives.ReadUInt16LittleEndian(exeImage.AsSpan(0x0C)).Should().Be(requiredMinAlloc,
@@ -367,6 +473,197 @@ public class DosProcessManagerTests {
             environmentSegment: 0);
 
         execResult.Success.Should().BeTrue("EXEC should provide {0} paragraphs for the child process", desiredMinimumParagraphs);
+    }
+
+    [Fact]
+    public void ComImageThatCannotFit_DoesNotConsumeTheLargestFreeBlock() {
+        // Arrange
+        DosProcessManagerTestContext context = CreateContext();
+        context.ProcessManager.CreateRootCommandComPsp();
+        DosMemoryControlBlock largestFree = context.MemoryManager.FindLargestFree();
+        ushort originalLargestFreeSize = largestFree.Size;
+        int paragraphsNeeded = largestFree.Size + 1;
+        int fileLength = (paragraphsNeeded - DosProgramSegmentPrefix.PspSizeInParagraphs)
+            * DosSysVars.ParagraphSizeInBytes;
+        context.ZDrive.AddFile("TOOBIG.COM", new byte[fileLength]);
+        ushort environmentSegment = GetRootPsp(context).EnvironmentTableSegment;
+
+        // Act
+        DosExecResult result = context.ProcessManager.LoadOrLoadAndExecute(
+            "Z:\\TOOBIG.COM", CreateParameterBlock(), string.Empty,
+            DosExecLoadType.LoadAndExecute, environmentSegment);
+
+        // Assert
+        result.Success.Should().BeFalse();
+        result.ErrorCode.Should().Be(DosErrorCode.InsufficientMemory);
+        DosMemoryControlBlock remainingFree = context.MemoryManager.FindLargestFree();
+        remainingFree.IsFree.Should().BeTrue();
+        remainingFree.Size.Should().Be(originalLargestFreeSize);
+    }
+
+    [Fact]
+    public void ExecLoadAndExecuteCom_RegistersDosProgramImage() {
+        // Arrange
+        DosProcessManagerTestContext context = CreateContext();
+        context.ProcessManager.CreateRootCommandComPsp();
+
+        using TempFile tempFile = new("DosProcessManagerTests");
+        string comHostPath = CreateFileFromResource(tempFile, "child.com", "nop_sled_ret_1.com");
+        string comFilePath = AddFileToZDrive(context, comHostPath);
+
+        // Act
+        DosExecResult result = context.ProcessManager.LoadOrLoadAndExecute(
+            comFilePath, CreateParameterBlock(), string.Empty,
+            DosExecLoadType.LoadAndExecute, environmentSegment: 0);
+
+        // Assert
+        result.Success.Should().BeTrue();
+        LoadedImage image = context.Registry.Images.Should().ContainSingle().Subject;
+        image.Kind.Should().Be(LoadedImageKind.DosProgram);
+        image.Name.Should().Be(comFilePath);
+        image.FirstSegment.Should().Be(result.InitialCS);
+        image.StartAddress.Should().Be(
+            MemoryUtils.ToPhysicalAddress(result.InitialCS, DosProgramSegmentPrefix.PspSize));
+        image.SizeInBytes.Should().Be((uint)new FileInfo(comHostPath).Length);
+    }
+
+    [Fact]
+    public void ExecLoadOnlyCom_RegistersDosProgramImage() {
+        // Arrange
+        DosProcessManagerTestContext context = CreateContext();
+        context.ProcessManager.CreateRootCommandComPsp();
+
+        using TempFile tempFile = new("DosProcessManagerTests");
+        string comHostPath = CreateFileFromResource(tempFile, "child.com", "nop_sled_ret_1.com");
+        string comFilePath = AddFileToZDrive(context, comHostPath);
+
+        // Act
+        DosExecResult result = context.ProcessManager.LoadOrLoadAndExecute(
+            comFilePath, CreateParameterBlock(), string.Empty,
+            DosExecLoadType.LoadOnly, environmentSegment: 0);
+
+        // Assert
+        result.Success.Should().BeTrue();
+        LoadedImage image = context.Registry.Images.Should().ContainSingle().Subject;
+        image.Kind.Should().Be(LoadedImageKind.DosProgram);
+        image.Name.Should().Be(comFilePath);
+        image.FirstSegment.Should().Be(result.InitialCS);
+        image.StartAddress.Should().Be(
+            MemoryUtils.ToPhysicalAddress(result.InitialCS, DosProgramSegmentPrefix.PspSize));
+        image.SizeInBytes.Should().Be((uint)new FileInfo(comHostPath).Length);
+    }
+
+    [Fact]
+    public void ExecLoadAndExecuteExe_RegistersDosProgramImage() {
+        // Arrange
+        DosProcessManagerTestContext context = CreateContext();
+        context.ProcessManager.CreateRootCommandComPsp();
+
+        using TempFile tempFile = new("DosProcessManagerTests");
+        string exeHostPath = CreateFileFromResource(tempFile, "program.exe", "exe_image_0_ffff.bin");
+        string exeFilePath = AddFileToZDrive(context, exeHostPath);
+
+        // Act
+        DosExecResult result = context.ProcessManager.LoadOrLoadAndExecute(
+            exeFilePath, CreateParameterBlock(), string.Empty,
+            DosExecLoadType.LoadAndExecute, environmentSegment: 0);
+
+        // Assert
+        result.Success.Should().BeTrue();
+        DosExeFile exeFile = new(new ByteArrayReaderWriter(File.ReadAllBytes(exeHostPath)));
+        LoadedImage image = context.Registry.Images.Should().ContainSingle().Subject;
+        image.Kind.Should().Be(LoadedImageKind.DosProgram);
+        image.Name.Should().Be(exeFilePath);
+        image.FirstSegment.Should().Be(context.CurrentPspSegment);
+        ushort loadImageSegment = (ushort)(result.InitialCS - exeFile.InitCS);
+        image.StartAddress.Should().Be(MemoryUtils.ToPhysicalAddress(loadImageSegment, 0));
+        image.SizeInBytes.Should().Be(exeFile.ProgramSize);
+    }
+
+    [Fact]
+    public void LoadOverlay_RegistersOverlayImage() {
+        // Arrange
+        DosProcessManagerTestContext context = CreateContext();
+        context.ProcessManager.CreateRootCommandComPsp();
+
+        using TempFile tempFile = new("DosProcessManagerTests");
+        string overlayFilePath =
+            CreateFileFromResource(tempFile, "overlay.exe", "overlay_exe_image_with_relocation.bin");
+
+        // Act
+        const ushort loadSegment = 0x4000;
+        DosExecResult result = context.ProcessManager.LoadOverlay(overlayFilePath, loadSegment, 0x1234);
+
+        // Assert
+        result.Success.Should().BeTrue();
+        DosExeFile exeFile = new(new ByteArrayReaderWriter(File.ReadAllBytes(overlayFilePath)));
+        LoadedImage image = context.Registry.Images.Should().ContainSingle().Subject;
+        image.Kind.Should().Be(LoadedImageKind.DosOverlay);
+        image.Name.Should().Be(overlayFilePath);
+        image.FirstSegment.Should().Be(loadSegment);
+        image.StartAddress.Should().Be(MemoryUtils.ToPhysicalAddress(loadSegment, 0));
+        image.SizeInBytes.Should().Be(exeFile.ProgramSize);
+    }
+
+    [Fact]
+    public void LoadInitialProgramFromBytes_RegistersInternalBatchProgramImage() {
+        // Arrange
+        DosProcessManagerTestContext context = CreateContext();
+        context.ProcessManager.CreateRootCommandComPsp();
+
+        // Act
+        byte[] comBytes = [0x90, 0x90, 0xC3];
+        DosExecResult result = context.ProcessManager.LoadInitialProgramFromBytes(comBytes, SegmentedAddress.ZERO);
+
+        // Assert
+        result.Success.Should().BeTrue();
+        LoadedImage image = context.Registry.Images.Should().ContainSingle().Subject;
+        image.Kind.Should().Be(LoadedImageKind.InternalBatchProgram);
+        image.Name.Should().Be("BATCH$$$.COM");
+        image.FirstSegment.Should().Be(result.InitialCS);
+        image.StartAddress.Should().Be(
+            MemoryUtils.ToPhysicalAddress(result.InitialCS, DosProgramSegmentPrefix.PspSize));
+        image.SizeInBytes.Should().Be((uint)comBytes.Length);
+    }
+
+    [Fact]
+    public void FailedExec_RegistersNoImage() {
+        // Arrange
+        DosProcessManagerTestContext context = CreateContext();
+        context.ProcessManager.CreateRootCommandComPsp();
+
+        // Act
+        DosExecResult result = context.ProcessManager.LoadOrLoadAndExecute(
+            "missing_program.com", CreateParameterBlock(), string.Empty,
+            DosExecLoadType.LoadAndExecute, environmentSegment: 0);
+
+        // Assert
+        result.Success.Should().BeFalse();
+        context.Registry.Images.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void ImageLoaded_FiresAfterRelocationsAreApplied() {
+        // Arrange
+        DosProcessManagerTestContext context = CreateContext();
+        context.ProcessManager.CreateRootCommandComPsp();
+
+        using TempFile tempFile = new("DosProcessManagerTests");
+        string overlayFilePath =
+            CreateFileFromResource(tempFile, "overlay.exe", "overlay_exe_image_with_relocation.bin");
+
+        const ushort loadSegment = 0x4000;
+        const ushort relocationFactor = 0x1234;
+        ushort? relocatedWordAtEvent = null;
+        context.Registry.ImageLoaded += (_, _) =>
+            relocatedWordAtEvent = context.Memory.UInt16[MemoryUtils.ToPhysicalAddress(loadSegment, 0)];
+
+        // Act
+        DosExecResult result = context.ProcessManager.LoadOverlay(overlayFilePath, loadSegment, relocationFactor);
+
+        // Assert
+        result.Success.Should().BeTrue();
+        relocatedWordAtEvent.Should().Be((ushort)(0x0042 + relocationFactor));
     }
 
     private static DosProcessManagerTestContext CreateContext(ushort? programEntryPointSegment = null) {
@@ -395,12 +692,16 @@ public class DosProcessManagerTests {
         VgaFunctionality vgaFunctionality = new(memory, interruptVectorTable, ioPortDispatcher, biosDataArea, vgaRom, new VideoState(), true);
 
         DosDriveManager driveManager = DosTestHelpers.CreateDriveManager(loggerService, null);
+        MemoryDrive zDrive = new MemoryDrive { DriveLetter = 'Z', Label = "MEMORY" };
+        driveManager.MountMemoryDrive(zDrive);
         DosSysVars dosSysVars = DosTestHelpers.CreateDosSysVars(memory, loggerService,
             configuration.ProgramEntryPointSegment);
         DosMemoryManager memoryManager = new(memory, initialPspSegment, loggerService, dosSysVars, false, false);
         DosTables dosTables = new(memory);
         DosCodePageState dosCodePageState = DosCodePageState.Create(850, CountryId.UnitedStates);
-        DosFileManager fileManager = new(memory, new DosStringDecoder(memory, state, dosCodePageState), driveManager, loggerService, new List<IVirtualDevice>());
+        IEmulatedClock emulatedClock = Substitute.For<IEmulatedClock>();
+        emulatedClock.CurrentDateTime.Returns(new DateTimeOffset(1980, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        DosFileManager fileManager = new(memory, new DosStringDecoder(memory, state, dosCodePageState), driveManager, loggerService, new List<IVirtualDevice>(), emulatedClock);
         IBatchDisplayCommandHandler batchDisplayCommandHandler = new DosBatchDisplayCommandHandler(vgaFunctionality);
         Mscdex mscdex = new(state, memory, loggerService, new DriveActivityNotifier());
         DosDriveStatusProvider driveStatusProvider = new(driveManager, mscdex);
@@ -418,6 +719,7 @@ public class DosProcessManagerTests {
             });
         IDriveActivityNotifier activityNotifier = Substitute.For<IDriveActivityNotifier>();
 
+        LoadedImageRegistry registry = new();
         DosProcessManager processManager = new(
             memory,
             stack,
@@ -431,10 +733,13 @@ public class DosProcessManagerTests {
             channelCreator,
             activityNotifier,
             batchDisplayCommandHandler,
+            registry,
+            new RecordedRunFacts(),
             new Dictionary<string, string>(),
+            new DosDateTime(emulatedClock, loggerService),
             loggerService);
 
-        return new DosProcessManagerTestContext(memory, processManager, state, memoryManager);
+        return new DosProcessManagerTestContext(memory, processManager, state, memoryManager, registry, zDrive);
     }
 
     private static DosProgramSegmentPrefix GetRootPsp(DosProcessManagerTestContext context) {
@@ -449,6 +754,12 @@ public class DosProcessManagerTests {
     private static string CreateFileFromResource(TempFile tempFile, string targetFileName, string resourceFileName) {
         byte[] content = File.ReadAllBytes(Path.Join(AppContext.BaseDirectory, "Resources", ResourceDirectory, resourceFileName));
         return tempFile.CreateFile(targetFileName, content);
+    }
+
+    private static string AddFileToZDrive(DosProcessManagerTestContext context, string hostPath) {
+        string dosName = Path.GetFileName(hostPath).ToUpperInvariant();
+        context.ZDrive.AddFile(dosName, File.ReadAllBytes(hostPath));
+        return $@"Z:\{dosName}";
     }
 
     private static byte[] BuildLargeEnvironmentBytes(int totalLength) {
@@ -527,17 +838,21 @@ public class DosProcessManagerTests {
 
     private sealed class DosProcessManagerTestContext {
         public DosProcessManagerTestContext(Memory memory, DosProcessManager processManager,
-            State state, DosMemoryManager memoryManager) {
+            State state, DosMemoryManager memoryManager, LoadedImageRegistry registry, MemoryDrive zDrive) {
             Memory = memory;
             ProcessManager = processManager;
             State = state;
             MemoryManager = memoryManager;
+            Registry = registry;
+            ZDrive = zDrive;
         }
 
         public Memory Memory { get; }
         public DosProcessManager ProcessManager { get; }
         public State State { get; }
         public DosMemoryManager MemoryManager { get; }
+        public LoadedImageRegistry Registry { get; }
+        public MemoryDrive ZDrive { get; }
 
         /// <summary>
         /// Gets the current PSP segment directly from the DOS SDA.

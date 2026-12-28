@@ -7,18 +7,15 @@ using Spice86.Core.Emulator.CPU;
 using Spice86.Core.Emulator.InterruptHandlers.Dos;
 using Spice86.Core.Emulator.LoadableFile.Dos;
 using Spice86.Core.Emulator.Memory;
-using Spice86.Core.Emulator.Memory.ReaderWriter;
 using Spice86.Core.Emulator.OperatingSystem.Batch;
-using Spice86.Core.Emulator.OperatingSystem.Enums;
-using Spice86.Core.Emulator.OperatingSystem.Structures;
 using Spice86.Shared.Interfaces;
 
 using System.IO;
 
-internal class DosProgramLoader : DosFileLoader {
+internal sealed class DosProgramLoader : DosFileLoader {
     private readonly ProgramLoadOptions _options;
-    protected readonly DosProcessManager _processManager;
-    protected readonly DosFileManager _fileManager;
+    private readonly DosProcessManager _processManager;
+    private readonly DosFileManager _fileManager;
 
     public DosProgramLoader(ProgramLoadOptions options, IMemory memory,
         State state, DosInt21Handler int21Handler,
@@ -40,60 +37,59 @@ internal class DosProgramLoader : DosFileLoader {
             cDrive = Path.GetDirectoryName(file) ?? "C:\\";
         }
 
-        // Convert host file path to DOS path relative to C drive
-        string absoluteDosPath;
-
-        if (file.Length >= cDrive.Length) {
-            absoluteDosPath = $"C:{file[cDrive.Length..]}";
-        } else {
-            string fileName = Path.GetFileName(file);
-            absoluteDosPath = $"C:{fileName}";
+        string? absoluteDosPath = TryGetDosPathOnCDrive(file, cDrive);
+        if (absoluteDosPath is null) {
+            FailStart(file, $"it is outside of the C: drive folder {cDrive}");
+            return File.ReadAllBytes(file);
         }
 
         string commandTail = arguments ?? string.Empty;
         _processManager.BatchExecutionEngine.ConfigureHostStartupProgram(absoluteDosPath, commandTail);
 
-        DosExecParameterBlock paramBlock = new(new ByteArrayReaderWriter(new byte[DosExecParameterBlock.Size]), 0);
-        if (_processManager.BatchExecutionEngine.TryStart(out LaunchRequest launchRequest)) {
-            if (!_processManager.BatchExecutionEngine.ApplyRedirectionForLaunch(launchRequest)) {
-                _state.IsRunning = false;
-                return File.ReadAllBytes(file);
-            }
-
-            DosExecResult result = LoadLaunchRequest(launchRequest, paramBlock);
-
-            if (!result.Success) {
-                _processManager.BatchExecutionEngine.RestoreStandardHandlesAfterLaunch();
-                _state.IsRunning = false;
-                return File.ReadAllBytes(file);
-            }
-
+        if (_processManager.TryLoadStartupProgram(out LaunchRequest launchRequest, out string? firstFailure)) {
             string? launchedHostPath = GetHostPathForLaunchedProgram(launchRequest);
             if (!string.IsNullOrWhiteSpace(launchedHostPath) && File.Exists(launchedHostPath)) {
                 return File.ReadAllBytes(launchedHostPath);
             }
-        } else {
+        } else if (firstFailure is not null) {
+            FailStart(file, $"{firstFailure} (C: drive {cDrive})");
+        } else if (_processManager.BatchExecutionEngine.HasEnteredBatchFile) {
             _state.IsRunning = false;
+        } else {
+            FailStart(file, $"its command line could not be run: {absoluteDosPath} {commandTail}");
         }
 
         return File.ReadAllBytes(file);
     }
 
-    protected virtual DosExecResult LoadLaunchRequest(LaunchRequest launchRequest,
-        DosExecParameterBlock paramBlock) {
-        if (launchRequest is BootLaunchRequest bootLaunchRequest) {
-            return _processManager.LoadInitialBootProgram(bootLaunchRequest.DriveLetter);
+    private void FailStart(string file, string reason) {
+        StartError = $"Cannot start {file}: {reason}";
+        if (_loggerService.IsEnabled(LogLevel.Error)) {
+            _loggerService.LogError("{StartError}", StartError);
         }
-
-        if (launchRequest is not ProgramLaunchRequest programLaunchRequest) {
-            return DosExecResult.Fail(DosErrorCode.InvalidDrive);
-        }
-
-        return _processManager.LoadInitialProgram(programLaunchRequest.ProgramName, paramBlock,
-            programLaunchRequest.CommandTail, paramBlock.EnvironmentSegment);
+        _state.IsRunning = false;
     }
 
-    protected virtual string? GetHostPathForLaunchedProgram(LaunchRequest launchRequest) {
+    /// <summary>
+    /// Maps the host path of the startup program to its DOS path on C:. Both paths are made absolute first,
+    /// because the C: drive folder can be given relative to the working directory while the program path is
+    /// absolute. Returns <c>null</c> for a program outside the C: drive folder, which DOS cannot reach.
+    /// </summary>
+    private static string? TryGetDosPathOnCDrive(string file, string cDrive) {
+        string pathInCDrive = Path.GetRelativePath(Path.GetFullPath(cDrive), Path.GetFullPath(file));
+        if (IsOutsideOfFolder(pathInCDrive)) {
+            return null;
+        }
+        return $"C:{Path.DirectorySeparatorChar}{pathInCDrive}";
+    }
+
+    private static bool IsOutsideOfFolder(string relativePath) {
+        return Path.IsPathRooted(relativePath)
+            || relativePath == ".."
+            || relativePath.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal);
+    }
+
+    private string? GetHostPathForLaunchedProgram(LaunchRequest launchRequest) {
         if (launchRequest is BootLaunchRequest) {
             return null;
         }

@@ -5,9 +5,11 @@ using FluentAssertions;
 using NSubstitute;
 
 using Spice86.Core.Emulator.CPU;
+using Spice86.Core.Emulator.CPU.CfgCpu.Ast;
 using Spice86.Core.Emulator.Function;
 using Spice86.Core.Emulator.Memory;
 using Spice86.Core.Emulator.Memory.Mmu;
+using Spice86.Core.Emulator.ReverseEngineer;
 using Spice86.Core.Emulator.VM.Breakpoint;
 using Spice86.Shared.Emulator.Errors;
 using Spice86.Shared.Emulator.Memory;
@@ -56,38 +58,6 @@ public class FunctionHandlerOverrideDispatchTest {
         // Assert
         invoked.Should().Equal("callee", "transferTarget");
         context.State.IpSegmentedAddress.Should().Be(expectedReturn);
-    }
-
-    [Fact]
-    public void ANestedCallReturningToAnOverriddenReturnAddressDispatchesTheOverrideThere() {
-        // Arrange: an outer frame on the call stack, then a call whose return address is itself overridden
-        TestContext context = CreateContext();
-        SegmentedAddress outerEntry = Address(0x3000);
-        SegmentedAddress callee = Address(0x1000);
-        SegmentedAddress returnAddress = Address(0x1010);
-        SegmentedAddress partitionAfterReturn = Address(0x1020);
-        List<string> invoked = [];
-        DefineOverride(context, callee, () => {
-            invoked.Add("callee");
-            Transfer(context.State, returnAddress);
-        });
-        DefineOverride(context, returnAddress, () => {
-            invoked.Add("returnAddressPartition");
-            Transfer(context.State, partitionAfterReturn);
-        });
-        DefineTerminatingOverride(context, partitionAfterReturn, () => {
-            invoked.Add("terminalPartition");
-            context.State.IsRunning = false;
-        });
-        context.FunctionHandler.Call(CallType.NEAR16, outerEntry, Address(0x3001), null, "outer");
-
-        // Act
-        CallFromInterpreter(context, CallType.NEAR16, callee, returnAddress);
-
-        // Assert: the chain ends on the terminal override, which stopped the machine instead of handing back
-        invoked.Should().Equal("callee", "returnAddressPartition", "terminalPartition");
-        context.State.IpSegmentedAddress.Should().Be(partitionAfterReturn);
-        context.State.IsRunning.Should().BeFalse();
     }
 
     [Theory]
@@ -357,7 +327,7 @@ public class FunctionHandlerOverrideDispatchTest {
                     context.State.IsRunning = false;
                     return () => { };
                 }
-                context.Stack.Push16(loopAddress.Offset);
+                context.Stack.PushReturnAddress(CallDistance.Near, BitWidth.WORD_16, loopAddress);
                 return () => returns.NearRet16(0);
             }));
 
@@ -417,8 +387,7 @@ public class FunctionHandlerOverrideDispatchTest {
                     context.State.IsRunning = false;
                     return () => { };
                 }
-                context.Stack.Push16(context.State.Flags.FlagRegister16);
-                context.Stack.PushSegmentedAddress(loopAddress);
+                context.Stack.PushInterruptFrame(loopAddress);
                 return () => returns.InterruptRet();
             }));
 

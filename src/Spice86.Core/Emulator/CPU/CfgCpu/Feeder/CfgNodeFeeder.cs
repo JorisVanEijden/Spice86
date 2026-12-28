@@ -8,8 +8,6 @@ using Spice86.Core.Emulator.CPU.CfgCpu.ParsedInstruction;
 using Spice86.Core.Emulator.Memory;
 using Spice86.Core.Emulator.VM.Breakpoint;
 
-using Spice86.Shared.Emulator.Memory;
-
 using SequentialIdAllocator = Spice86.Shared.Utils.SequentialIdAllocator;
 
 /// <summary>
@@ -31,6 +29,7 @@ public class CfgNodeFeeder {
         _nodeLinker = new(replacerRegistry, executionCompiler, idAllocator);
         InstructionsFeeder = new(emulatorBreakpointsManager, memory, state, replacerRegistry, executionCompiler, idAllocator,
             enableSpeculativeExploration ? _nodeLinker : null);
+        DiscoveryQueue = new(InstructionsFeeder.Explorer, NodeIndex);
     }
 
     public InstructionsFeeder InstructionsFeeder { get; }
@@ -38,12 +37,12 @@ public class CfgNodeFeeder {
     /// <summary>Persistent graph index spanning all nodes (observed + speculative).</summary>
     public CfgNodeIndex NodeIndex => InstructionsFeeder.NodeIndex;
 
-    /// <summary>
-    /// Seeds known-safe interrupt handler entry points for speculative exploration.
-    /// No-op when speculative exploration is disabled.
-    /// </summary>
-    public void SeedKnownSafeHandlers(IReadOnlyList<SegmentedAddress> handlerAddresses) =>
-        InstructionsFeeder.SeedKnownSafeHandlers(handlerAddresses);
+    internal DiscoveryQueue DiscoveryQueue { get; }
+
+    internal void Clear() {
+        DiscoveryQueue.Clear();
+        InstructionsFeeder.Clear();
+    }
 
     /// <summary>
     /// Parses or retrieves from cache the instruction at the current IP from memory.
@@ -52,7 +51,11 @@ public class CfgNodeFeeder {
     public CfgInstruction GetInstructionFromMemoryAtIp() =>
         InstructionsFeeder.GetInstructionFromMemory(_state.IpSegmentedAddress);
 
+    /// <summary>Makes <paramref name="node"/> the first node of its block, as an entry point must be.</summary>
+    internal void StartBlockAt(ICfgNode node) => _nodeLinker.StartBlockAt(node);
+
     public ICfgNode GetLinkedCfgNodeToExecute(ExecutionContext executionContext) {
+        DiscoveryQueue.Drain();
         ICfgNode toExecute = DetermineToExecute(executionContext);
         ICfgNode? lastExecuted = executionContext.LastExecuted;
         if (lastExecuted is not { CanHaveMoreSuccessors: true }) {
@@ -112,8 +115,8 @@ public class CfgNodeFeeder {
         // owned entirely by InstructionsFeeder (which holds the reconciler); we only ask it to
         // resolve this specific graph node.
         if (graphNodeAfterReconciliation is CfgInstruction speculativeInGraph && speculativeInGraph.IsSpeculative) {
-            if (InstructionsFeeder.TryPromoteStaleSpeculativeNode(speculativeInGraph, fromMemory)) {
-                return speculativeInGraph;
+            if (InstructionsFeeder.TryReconcileStaleSpeculativeNode(speculativeInGraph, fromMemory) is { } observed) {
+                return observed;
             }
             return fromMemory;
         }

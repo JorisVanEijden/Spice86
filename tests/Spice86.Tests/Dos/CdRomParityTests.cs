@@ -2,6 +2,8 @@ namespace Spice86.Tests.Dos;
 
 using System;
 using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
 
 using FluentAssertions;
 
@@ -79,6 +81,146 @@ public class CdRomParityTests {
             "image-backed drives do not transition to an open tray state on eject requests");
         postEjectMediaChanged.Should().BeFalse(
             "image-backed drives treat eject as a no-op rather than a media change");
+    }
+
+    [Fact]
+    public async Task CdAudioPlayer_StopPlayback_WaitsForAnInFlightAudioCallback() {
+        // Arrange: an audio channel over a drive whose image read blocks until the test releases it.
+        BlockingAudioImage image = new();
+        SoundChannel[] channelSlot = new SoundChannel[1];
+        ISoundChannelCreator channelCreator = Substitute.For<ISoundChannelCreator>();
+        channelCreator
+            .AddChannel(Arg.Any<Action<int>>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<HashSet<ChannelFeature>>())
+            .Returns(callInfo => {
+                Action<int> handler = (Action<int>)callInfo[0];
+                channelSlot[0] = new SoundChannel(handler, "CD Audio", new HashSet<ChannelFeature>());
+                channelSlot[0].SampleRate = 44100;
+                return channelSlot[0];
+            });
+        CdRomDrive drive = new(image, channelCreator, Substitute.For<IDriveActivityNotifier>(), 'D');
+        CdAudioPlayer player = new(drive, channelCreator, Substitute.For<IDriveActivityNotifier>(), 'D');
+        drive.PlayAudio(0, 4);
+        player.StartPlayback();
+
+        // Act: the mixer thread calls the audio callback while another thread stops playback.
+        Task<bool> mixTask = Task.Run(() => {
+            channelSlot[0].Mix(588);
+            return true;
+        }, TestContext.Current.CancellationToken);
+        (await image.ReadEntered.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken)).Should()
+            .BeTrue("the audio callback should reach the drive read");
+        Task<bool> stopTask = Task.Run(() => {
+            player.StopPlayback();
+            return true;
+        }, TestContext.Current.CancellationToken);
+
+        // Assert
+        Task finished = await Task.WhenAny(stopTask, Task.Delay(TimeSpan.FromMilliseconds(500), TestContext.Current.CancellationToken));
+        ReferenceEquals(finished, stopTask).Should().BeFalse(
+            "StopPlayback must not return while an audio callback is still reading the image");
+        image.ReleaseRead.Release();
+        (await stopTask.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken)).Should().BeTrue();
+        image.InFlight.Should().Be(0, "no callback may still touch the image after StopPlayback returns");
+        (await mixTask.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken)).Should().BeTrue(
+            "the mixer loop must exit once the channel is disabled instead of spinning on a stopped playback");
+    }
+
+    [Fact]
+    public async Task CdAudioPlayer_ConcurrentStartStop_NeverLeavesTheChannelEnabledWithThePlaybackGateClosed() {
+        // Arrange: a real channel whose handler reads an image that returns no bytes.
+        EmptyAudioImage image = new();
+        int callbackEntries = 0;
+        SoundChannel[] channelSlot = new SoundChannel[1];
+        ISoundChannelCreator channelCreator = Substitute.For<ISoundChannelCreator>();
+        channelCreator
+            .AddChannel(Arg.Any<Action<int>>(), Arg.Any<int>(), Arg.Any<string>(), Arg.Any<HashSet<ChannelFeature>>())
+            .Returns(callInfo => {
+                Action<int> handler = (Action<int>)callInfo[0];
+                channelSlot[0] = new SoundChannel(frames => {
+                    Interlocked.Increment(ref callbackEntries);
+                    handler(frames);
+                }, "CD Audio", new HashSet<ChannelFeature>());
+                channelSlot[0].SampleRate = 44100;
+                return channelSlot[0];
+            });
+        CdRomDrive drive = new(image, channelCreator, Substitute.For<IDriveActivityNotifier>(), 'D');
+        CdAudioPlayer player = new(drive, channelCreator, Substitute.For<IDriveActivityNotifier>(), 'D');
+        drive.PlayAudio(0, 4);
+        using CancellationTokenSource stopToggling = new(TimeSpan.FromMilliseconds(500));
+
+        // Act: two threads flip playback on and off while the main thread runs the mixer loop.
+        Task[] togglers = [
+            Task.Run(() => {
+                while (!stopToggling.IsCancellationRequested) {
+                    player.StartPlayback();
+                    player.StopPlayback();
+                }
+            }, TestContext.Current.CancellationToken),
+            Task.Run(() => {
+                while (!stopToggling.IsCancellationRequested) {
+                    player.ResumePlayback();
+                    player.PausePlayback();
+                }
+            }, TestContext.Current.CancellationToken),
+        ];
+        CancellationToken testCancellation = TestContext.Current.CancellationToken;
+        Task<bool> mixTask = Task.Run(() => {
+            // The stress window can close before this task is scheduled, so keep attempting
+            // until the callback has been entered once. Each attempt re-opens the playback
+            // gate so a delayed start cannot skip callback coverage.
+            while (Volatile.Read(ref callbackEntries) == 0 && !testCancellation.IsCancellationRequested) {
+                player.ResumePlayback();
+                channelSlot[0].Mix(588);
+            }
+            return true;
+        }, testCancellation);
+
+        (await mixTask.WaitAsync(TimeSpan.FromSeconds(30), testCancellation)).Should().BeTrue();
+        player.StopPlayback();
+        await Task.WhenAll(togglers);
+
+        // Assert
+        channelSlot[0].IsEnabled.Should().BeFalse(
+            "a completed StopPlayback must leave the channel disabled even when concurrent callers flip the gate");
+        Volatile.Read(ref callbackEntries).Should().BeGreaterThan(0,
+            "the mixer must actually reach the audio callback while playback is enabled");
+    }
+
+    private sealed class EmptyAudioImage : ICdRomImage {
+        public IReadOnlyList<CdTrack> Tracks { get; } = new List<CdTrack>();
+        public int TotalSectors => 4;
+        public IsoVolumeDescriptor PrimaryVolume { get; } = new(string.Empty, 0, 0, 2048, 4);
+        public string? UpcEan => null;
+        public string ImagePath => string.Empty;
+
+        public int Read(int lba, Span<byte> destination, CdSectorMode mode) {
+            return 0;
+        }
+
+        public void Dispose() { }
+    }
+
+    private sealed class BlockingAudioImage : ICdRomImage {
+        private int _inFlight;
+
+        public SemaphoreSlim ReadEntered { get; } = new(0, 1);
+        public SemaphoreSlim ReleaseRead { get; } = new(0, 1);
+        public IReadOnlyList<CdTrack> Tracks { get; } = new List<CdTrack>();
+        public int TotalSectors => 4;
+        public IsoVolumeDescriptor PrimaryVolume { get; } = new(string.Empty, 0, 0, 2048, 4);
+        public string? UpcEan => null;
+        public string ImagePath => string.Empty;
+        public int InFlight => Volatile.Read(ref _inFlight);
+
+        public int Read(int lba, Span<byte> destination, CdSectorMode mode) {
+            Interlocked.Increment(ref _inFlight);
+            ReadEntered.Release();
+            ReleaseRead.Wait();
+            Interlocked.Decrement(ref _inFlight);
+            return 0;
+        }
+
+        public void Dispose() { }
     }
 
     [Fact]

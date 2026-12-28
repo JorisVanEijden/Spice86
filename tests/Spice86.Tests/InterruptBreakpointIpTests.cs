@@ -36,19 +36,21 @@ public class InterruptBreakpointIpTests {
         pauseHandler.Paused += () => {
             // This simulates what the UI does in OnPaused - immediately read State.IP
             capturedInPausedEvent = state.IpSegmentedAddress;
+            // Resume from the acknowledgement so the test does not hang
+            pauseHandler.Resume();
         };
 
         // Set up a breakpoint on INT 0Dh (which is in the interrupt test binary)
         emulatorBreakpointsManager.ToggleBreakPoint(new AddressBreakPoint(
             BreakPointType.CPU_INTERRUPT, 
             0xD, 
-            breakpoint => {
+            (breakpoint, _) => {
                 // Capture the current IP when the breakpoint callback is invoked (synchronous)
                 capturedInCallback = state.IpSegmentedAddress;
-                // Call RequestPause like UI would setup
+                // Call RequestPause like UI would setup, then block like the production GUI does:
+                // the acknowledgement fires Paused, which resumes.
                 pauseHandler.RequestPause($"Breakpoint {breakpoint.BreakPointType} reached");
-                // Immediately resume so the test doesn't hang
-                pauseHandler.Resume();
+                pauseHandler.WaitIfPaused();
             }, 
             false), 
             true);

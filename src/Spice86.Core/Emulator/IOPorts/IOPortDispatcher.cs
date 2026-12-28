@@ -27,6 +27,13 @@ public class IOPortDispatcher : DefaultIOPortHandler {
     }
 
     /// <summary>
+    /// Returns a copy of the current port / handler pairs. A tool can wrap a handler by passing
+    /// <see cref="ReplaceIOPortHandler"/> one that calls the original, and later put the original back the same way.
+    /// </summary>
+    public IReadOnlyDictionary<int, IIOPortHandler> GetIOPortHandlers() =>
+        new Dictionary<int, IIOPortHandler>(_ioPortHandlers);
+
+    /// <summary>
     /// Adds an I/O port handler to the dispatcher.
     /// </summary>
     /// <param name="port">The port number.</param>
@@ -37,7 +44,7 @@ public class IOPortDispatcher : DefaultIOPortHandler {
 
     /// <summary>
     /// Replaces (or adds) an I/O port handler for the given port.
-    /// Used by test harnesses to override device handlers.
+    /// Used by tools and test harnesses to override or wrap device handlers (see <see cref="GetIOPortHandlers"/>).
     /// </summary>
     /// <param name="port">The port number.</param>
     /// <param name="ioPortHandler">The I/O port handler to set.</param>

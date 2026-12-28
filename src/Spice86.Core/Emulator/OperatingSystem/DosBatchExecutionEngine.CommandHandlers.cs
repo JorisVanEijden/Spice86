@@ -74,7 +74,7 @@ internal sealed partial class DosBatchExecutionEngine {
         }
         if (normalizedArguments.Length == 0) {
             bool currentEcho = _batchFileContexts.Count > 0 ? _batchFileContexts.Peek().EchoEnabled : _echoEnabled;
-            WriteToStandardOutput(currentEcho ? "ECHO is ON.\r\n" : "ECHO is OFF.\r\n");
+            WriteToStandardOutput(currentEcho ? "ECHO is on.\r\n" : "ECHO is off.\r\n");
             return false;
         }
 
@@ -177,13 +177,6 @@ internal sealed partial class DosBatchExecutionEngine {
     private bool TryBuildPipelineCommands(string[] pipelineSegments, out string[] generatedCommands, out string[] temporaryDosFiles) {
         generatedCommands = Array.Empty<string>();
         temporaryDosFiles = Array.Empty<string>();
-
-        for (int i = 0; i < pipelineSegments.Length; i++) {
-            string segment = pipelineSegments[i].Trim();
-            if (!IsValidPipelineSegment(segment)) {
-                return false;
-            }
-        }
 
         int intermediateFileCount = pipelineSegments.Length - 1;
         List<string> tempFiles = new(intermediateFileCount);
@@ -292,10 +285,18 @@ internal sealed partial class DosBatchExecutionEngine {
         }
     }
 
-    private static string BuildTemporaryPipeFilePath(int index) {
-        string suffix = Guid.NewGuid().ToString("N")[..6].ToUpperInvariant();
-        string fileName = $"P{index % 10}{suffix}.TMP";
-        return $"C:\\{fileName}";
+    private int _temporaryPipeFileCounter;
+
+    private string BuildTemporaryPipeFilePath(int index) {
+        while (true) {
+            string fileName = $"P{index % 10}{_temporaryPipeFileCounter:X6}.TMP";
+            _temporaryPipeFileCounter++;
+            string dosPath = $"C:\\{fileName}";
+            string? hostPath = _dosFileManager.GetFullHostPathFromDos(dosPath);
+            if (string.IsNullOrWhiteSpace(hostPath) || !File.Exists(hostPath)) {
+                return dosPath;
+            }
+        }
     }
 
     private void WriteToStandardOutput(string text) {
@@ -514,13 +515,13 @@ internal sealed partial class DosBatchExecutionEngine {
             _loggerService.LogDebug("BATCH: REN {Args}", trimmed);
         }
         if (!TryExtractFirstToken(trimmed, out string source, out string tail)) {
-            WriteToStandardOutput("Insufficient parameters\r\n");
+            WriteToStandardOutput("Required parameter missing\r\n");
             return false;
         }
 
         string target = tail.Trim();
         if (target.Length == 0) {
-            WriteToStandardOutput("Insufficient parameters\r\n");
+            WriteToStandardOutput("Required parameter missing\r\n");
             return false;
         }
 
@@ -965,7 +966,6 @@ internal sealed partial class DosBatchExecutionEngine {
         string[] tokens = ParseArguments(arguments);
         bool help = false;
         bool shortMode = false;
-        bool hostSync = false;
         string setDateToken = string.Empty;
         for (int i = 0; i < tokens.Length; i++) {
             string token = tokens[i];
@@ -979,21 +979,12 @@ internal sealed partial class DosBatchExecutionEngine {
                 continue;
             }
 
-            if (string.Equals(token, "/H", StringComparison.OrdinalIgnoreCase)) {
-                hostSync = true;
-                continue;
-            }
-
             setDateToken = token;
         }
 
         if (help) {
-            WriteToStandardOutput("DATE [/T] [/H] [MM-DD-YYYY]\r\n");
+            WriteToStandardOutput("DATE [/T] [MM-DD-YYYY]\r\n");
             return false;
-        }
-
-        if (hostSync) {
-            _currentDateTime = DateTime.Now;
         }
 
         if (setDateToken.Length > 0) {
@@ -1002,11 +993,13 @@ internal sealed partial class DosBatchExecutionEngine {
                 return false;
             }
 
-            _currentDateTime = new DateTime(parsedDate.Year, parsedDate.Month, parsedDate.Day,
-                _currentDateTime.Hour, _currentDateTime.Minute, _currentDateTime.Second, _currentDateTime.Millisecond);
+            if (_dosDateTime.SetDate((ushort)parsedDate.Year, (byte)parsedDate.Month, (byte)parsedDate.Day) != 0) {
+                WriteToStandardOutput("Invalid date\r\n");
+                return false;
+            }
         }
 
-        DateTime now = _currentDateTime;
+        DateTimeOffset now = _dosDateTime.CurrentDateTime;
         if (shortMode) {
             WriteToStandardOutput($"{now:MM-dd-yyyy}\r\n");
             return false;
@@ -1024,7 +1017,6 @@ internal sealed partial class DosBatchExecutionEngine {
         string[] tokens = ParseArguments(arguments);
         bool help = false;
         bool shortMode = false;
-        bool hostSync = false;
         string setTimeToken = string.Empty;
         for (int i = 0; i < tokens.Length; i++) {
             string token = tokens[i];
@@ -1038,21 +1030,12 @@ internal sealed partial class DosBatchExecutionEngine {
                 continue;
             }
 
-            if (string.Equals(token, "/H", StringComparison.OrdinalIgnoreCase)) {
-                hostSync = true;
-                continue;
-            }
-
             setTimeToken = token;
         }
 
         if (help) {
-            WriteToStandardOutput("TIME [/T] [/H] [HH:MM:SS]\r\n");
+            WriteToStandardOutput("TIME [/T] [HH:MM:SS]\r\n");
             return false;
-        }
-
-        if (hostSync) {
-            _currentDateTime = DateTime.Now;
         }
 
         if (setTimeToken.Length > 0) {
@@ -1061,11 +1044,13 @@ internal sealed partial class DosBatchExecutionEngine {
                 return false;
             }
 
-            _currentDateTime = new DateTime(_currentDateTime.Year, _currentDateTime.Month, _currentDateTime.Day,
-                parsedTime.Hours, parsedTime.Minutes, parsedTime.Seconds, 0);
+            if (_dosDateTime.SetTime((byte)parsedTime.TotalHours, (byte)parsedTime.Minutes, (byte)parsedTime.Seconds, 0) != 0) {
+                WriteToStandardOutput("Invalid time\r\n");
+                return false;
+            }
         }
 
-        DateTime now = _currentDateTime;
+        DateTimeOffset now = _dosDateTime.CurrentDateTime;
         if (shortMode) {
             WriteToStandardOutput($"{now:HH:mm:ss}\r\n");
             return false;
@@ -1362,9 +1347,9 @@ internal sealed partial class DosBatchExecutionEngine {
             CdRomDrive drive = new CdRomDrive(images, _channelCreator, _activityNotifier, driveLetter);
             byte driveIndex = DosDriveManager.TryGetLetterIndex(driveLetter, out int idx) ? (byte)idx : (byte)3;
             MscdexDriveEntry entry = new MscdexDriveEntry(driveLetter, driveIndex, drive);
-            _mscdex.AddDrive(entry);
             string volumeLabel = drive.Image.PrimaryVolume.VolumeIdentifier ?? string.Empty;
-            _driveManager.RegisterCdRomDriveLetter(driveLetter, string.Empty, volumeLabel);
+            _driveManager.RegisterCdRomDriveLetter(driveLetter, string.Empty, volumeLabel, drive);
+            _mscdex.AddDrive(entry);
             string paths = string.Join(", ", imagePaths);
             WriteToStandardOutput($"Drive {driveLetter}: mounted {imagePaths.Count} CD-ROM image(s): {paths}\r\n");
         } catch (IOException ex) {
@@ -1382,8 +1367,8 @@ internal sealed partial class DosBatchExecutionEngine {
             CdRomDrive drive = new CdRomDrive(image, _channelCreator, _activityNotifier, driveLetter);
             byte driveIndex = DosDriveManager.TryGetLetterIndex(driveLetter, out int idx) ? (byte)idx : (byte)3;
             MscdexDriveEntry entry = new MscdexDriveEntry(driveLetter, driveIndex, drive);
+            _driveManager.RegisterCdRomDriveLetter(driveLetter, hostPath, volumeLabel, drive);
             _mscdex.AddDrive(entry);
-            _driveManager.RegisterCdRomDriveLetter(driveLetter, hostPath, volumeLabel);
             return true;
         } catch (IOException ex) {
             WriteToStandardOutput($"MOUNT: failed to create CD-ROM drive from folder: {ex.Message}\r\n");

@@ -7,6 +7,7 @@ using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.Emit;
 
 using Spice86.Core.Emulator.Function;
+using Spice86.Core.Emulator.ReverseEngineer.CfgCodeGeneration.Model;
 
 using System.Reflection;
 using System.Runtime.Loader;
@@ -14,24 +15,50 @@ using System.Runtime.Loader;
 internal sealed class GeneratedOverrideCompiler {
     private static readonly MetadataReference[] PlatformMetadataReferences = CreateMetadataReferences();
 
-    public GeneratedCompilation Compile(string source) {
-        SyntaxTree syntaxTree = CSharpSyntaxTree.ParseText(source, CSharpParseOptions.Default.WithLanguageVersion(LanguageVersion.Preview));
+    public GeneratedCompilation Compile(IReadOnlyList<string> sources) {
+        SyntaxTree[] syntaxTrees = sources
+            .Select(source => CSharpSyntaxTree.ParseText(source, CSharpParseOptions.Default.WithLanguageVersion(LanguageVersion.Preview)))
+            .ToArray();
+        return CompileTrees(syntaxTrees, sources);
+    }
+
+    /// <summary>Compiles <paramref name="files"/> keeping each file's name as its syntax tree's path,
+    /// so the metrics can split program and support parts by file.</summary>
+    public GeneratedCompilation Compile(IReadOnlyList<GeneratedSourceFile> files) {
+        SyntaxTree[] syntaxTrees = files
+            .Select(file => CSharpSyntaxTree.ParseText(file.Text,
+                CSharpParseOptions.Default.WithLanguageVersion(LanguageVersion.Preview), path: file.Name))
+            .ToArray();
+        return CompileTrees(syntaxTrees, files.Select(file => file.Text).ToArray());
+    }
+
+    private GeneratedCompilation CompileTrees(SyntaxTree[] syntaxTrees, IReadOnlyList<string> sources) {
         CSharpCompilation compilation = CSharpCompilation.Create(
             assemblyName: "Spice86.GeneratedCode.Tests." + Guid.NewGuid().ToString("N"),
-            syntaxTrees: [syntaxTree],
+            syntaxTrees: syntaxTrees,
             references: PlatformMetadataReferences,
             options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)
+                .WithMetadataImportOptions(MetadataImportOptions.All)
                 .WithGeneralDiagnosticOption(ReportDiagnostic.Error)
                 .WithOverflowChecks(false));
 
         MemoryStream peStream = new();
         EmitResult emitResult = compilation.Emit(peStream);
-        return new GeneratedCompilation(source, syntaxTree, emitResult, peStream);
+        return new GeneratedCompilation(sources, compilation, emitResult, peStream);
     }
 
-    public CompiledGeneratedOverride CompileSupplier(string source) {
-        return CompileSupplier(Compile(source));
+    public GeneratedCompilation Compile(GeneratedCSharpProgram program) => Compile(program.Files);
+
+    public CompiledGeneratedOverride CompileSupplier(IReadOnlyList<string> sources) {
+        return CompileSupplier(Compile(sources));
     }
+
+    public CompiledGeneratedOverride CompileSupplier(GeneratedCSharpProgram program) {
+        return CompileSupplier(Compile(program));
+    }
+
+    internal static IReadOnlyList<string> TextsOf(GeneratedCSharpProgram program) =>
+        program.Files.Select(file => file.Text).ToArray();
 
     public CompiledGeneratedOverride CompileSupplier(GeneratedCompilation compiled) {
         using MemoryStream peStream = compiled.PeStream;

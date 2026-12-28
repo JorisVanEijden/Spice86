@@ -190,7 +190,7 @@ internal sealed partial class DosBatchExecutionEngine {
         return false;
     }
 
-    internal bool TryHandleIf(string arguments, CommandRedirection inheritedRedirection, out LaunchRequest launchRequest) {
+    internal bool TryHandleIf(string commandLine, string arguments, CommandRedirection inheritedRedirection, out LaunchRequest launchRequest) {
         launchRequest = ContinueBatchExecutionLaunchRequest.Instance;
 
         string working = arguments.TrimStart();
@@ -202,8 +202,9 @@ internal sealed partial class DosBatchExecutionEngine {
 
         if (ConsumeKeyword(ref working, "ERRORLEVEL")) {
             string errorLevelExpression = TrimLeadingEqualsAndWhitespace(working);
-            if (!TryExtractFirstToken(errorLevelExpression, out string levelToken, out string commandPart)) {
-                return false;
+            if (!TryExtractFirstToken(errorLevelExpression, out string levelToken, out string commandPart)
+                || commandPart.Length == 0) {
+                return SkipInvalidLine(commandLine);
             }
 
             if (!int.TryParse(levelToken, out int threshold)) {
@@ -216,7 +217,7 @@ internal sealed partial class DosBatchExecutionEngine {
                     threshold, _lastExitCode, condition, hasNot);
             }
             if (condition != hasNot) {
-                bool launched = TryExecuteCommandLine(commandPart, out launchRequest);
+                bool launched = TryExecuteCommandLine(AppendRedirection(commandPart, inheritedRedirection), out launchRequest);
                 return ApplyInheritedRedirection(inheritedRedirection, launched, ref launchRequest);
             }
 
@@ -225,7 +226,7 @@ internal sealed partial class DosBatchExecutionEngine {
 
         if (ConsumeKeyword(ref working, "EXIST")) {
             if (!TryExtractFirstToken(working, out string fileToken, out string commandPart)) {
-                return false;
+                return SkipInvalidLine(commandLine);
             }
 
             bool exists = DoesFileExist(fileToken);
@@ -234,7 +235,7 @@ internal sealed partial class DosBatchExecutionEngine {
                     fileToken, exists, hasNot);
             }
             if (exists != hasNot) {
-                bool launched = TryExecuteCommandLine(commandPart, out launchRequest);
+                bool launched = TryExecuteCommandLine(AppendRedirection(commandPart, inheritedRedirection), out launchRequest);
                 return ApplyInheritedRedirection(inheritedRedirection, launched, ref launchRequest);
             }
 
@@ -243,13 +244,21 @@ internal sealed partial class DosBatchExecutionEngine {
 
         int compareIndex = working.IndexOf("==", StringComparison.Ordinal);
         if (compareIndex < 0) {
-            return false;
+            return SkipInvalidLine(commandLine);
         }
 
         string left = working[..compareIndex].Trim();
         string rightAndCommand = working[(compareIndex + 2)..].TrimStart();
+        if (rightAndCommand.Length == 0) {
+            return SkipInvalidLine(commandLine);
+        }
+
         if (!TryExtractIfComparisonToken(rightAndCommand, out string rightToken, out string commandSegment)) {
             return false;
+        }
+
+        if (commandSegment.Length == 0) {
+            return SkipInvalidLine(commandLine);
         }
 
         bool equals = string.Equals(left, rightToken, StringComparison.Ordinal);
@@ -258,7 +267,7 @@ internal sealed partial class DosBatchExecutionEngine {
                 left, rightToken, equals, hasNot);
         }
         if (equals != hasNot) {
-            bool launched = TryExecuteCommandLine(commandSegment, out launchRequest);
+            bool launched = TryExecuteCommandLine(AppendRedirection(commandSegment, inheritedRedirection), out launchRequest);
             return ApplyInheritedRedirection(inheritedRedirection, launched, ref launchRequest);
         }
 
@@ -296,7 +305,7 @@ internal sealed partial class DosBatchExecutionEngine {
         return token.Length > 0;
     }
 
-    internal bool TryHandleFor(string arguments, CommandRedirection commandRedirection, out LaunchRequest launchRequest) {
+    internal bool TryHandleFor(string commandLine, string arguments, CommandRedirection commandRedirection, out LaunchRequest launchRequest) {
         launchRequest = ContinueBatchExecutionLaunchRequest.Instance;
 
         if (_loggerService.IsEnabled(LogLevel.Debug)) {
@@ -304,8 +313,9 @@ internal sealed partial class DosBatchExecutionEngine {
         }
 
         string working = arguments.TrimStart();
-        if (!TryExtractFirstToken(working, out string variableToken, out string restAfterVariable)) {
-            return false;
+        if (!TryExtractFirstToken(working, out string variableToken, out string restAfterVariable)
+            || variableToken[0] != '%' || variableToken.TrimStart('%').Length == 0) {
+            return SkipInvalidLine(commandLine);
         }
 
         if (!TryGetForVariable(variableToken, out char variableName)) {
@@ -316,28 +326,28 @@ internal sealed partial class DosBatchExecutionEngine {
         if (afterIn.StartsWith("IN(", StringComparison.OrdinalIgnoreCase)) {
             afterIn = afterIn[2..];
         } else if (!ConsumeKeyword(ref afterIn, "IN")) {
-            return false;
+            return SkipInvalidLine(commandLine);
         }
 
         string inSegment = afterIn.TrimStart();
         if (inSegment.Length < 2 || inSegment[0] != '(') {
-            return false;
+            return SkipInvalidLine(commandLine);
         }
 
         int closeParen = FindClosingParenthesisOutsideQuotes(inSegment);
         if (closeParen < 0) {
-            return false;
+            return SkipInvalidLine(commandLine);
         }
 
         string listSegment = inSegment[1..closeParen];
         string afterList = inSegment[(closeParen + 1)..].TrimStart();
         if (!ConsumeKeyword(ref afterList, "DO")) {
-            return false;
+            return SkipInvalidLine(commandLine);
         }
 
         string commandTemplate = afterList.TrimStart();
         if (string.IsNullOrWhiteSpace(commandTemplate)) {
-            return false;
+            return SkipInvalidLine(commandLine);
         }
 
         string[] listValues = ParseForList(listSegment);
@@ -380,6 +390,9 @@ internal sealed partial class DosBatchExecutionEngine {
         }
         BatchFileContext context = new BatchFileContext(dosPath, lines, arguments, Array.Empty<string>());
         _batchFileContexts.Push(context);
+        if (!string.Equals(dosPath, AutoExecPath, StringComparison.OrdinalIgnoreCase)) {
+            HasEnteredBatchFile = true;
+        }
         return true;
     }
 

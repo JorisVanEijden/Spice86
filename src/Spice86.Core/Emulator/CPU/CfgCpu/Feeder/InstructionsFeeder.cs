@@ -25,7 +25,6 @@ public class InstructionsFeeder : IClearable {
     private readonly InstructionParser _instructionParser;
     private readonly SignatureReducer _signatureReducer;
     private readonly CfgNodeExecutionCompiler _executionCompiler;
-    private readonly SpeculativeExplorer? _speculativeExplorer;
     private readonly SpeculativeReconciler? _speculativeReconciler;
 
     public InstructionsFeeder(EmulatorBreakpointsManager emulatorBreakpointsManager, IMemory memory, State cpuState,
@@ -39,7 +38,7 @@ public class InstructionsFeeder : IClearable {
         NodeIndex = new(replacerRegistry);
         if (nodeLinker is not null) {
             // Speculative exploration is enabled when a node linker is provided
-            _speculativeExplorer = new(_instructionParser, NodeIndex, nodeLinker);
+            Explorer = new(memory, _instructionParser, NodeIndex, nodeLinker);
             SpeculativePromoter promoter = new(executionCompiler, CurrentInstructions, PreviousInstructions);
             SpeculativeReachabilityPruner pruner = new(replacerRegistry);
             _speculativeReconciler = new(promoter, pruner, _signatureReducer, NodeIndex);
@@ -50,21 +49,7 @@ public class InstructionsFeeder : IClearable {
     public PreviousInstructions PreviousInstructions { get; }
     public CfgNodeIndex NodeIndex { get; }
 
-    /// <summary>
-    /// Seeds known-safe interrupt handler entry points for speculative exploration with
-    /// continuation-following enabled. Each address is decoded speculatively (if not already
-    /// in the index) and its full handler body is explored including post-call/int continuations.
-    /// No-op when the speculative explorer is disabled.
-    /// </summary>
-    /// <param name="handlerAddresses">Entry addresses of emulator-installed interrupt handlers.</param>
-    public void SeedKnownSafeHandlers(IReadOnlyList<SegmentedAddress> handlerAddresses) {
-        if (_speculativeExplorer is null) {
-            return;
-        }
-        foreach (SegmentedAddress entry in handlerAddresses) {
-            _speculativeExplorer.SeedKnownSafe(entry);
-        }
-    }
+    internal SpeculativeExplorer? Explorer { get; }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public CfgInstruction GetInstructionFromMemory(SegmentedAddress address) {
@@ -117,8 +102,8 @@ public class InstructionsFeeder : IClearable {
         if (matchingSpeculative is { IsSpeculative: true }) {
             existingSpeculative = matchingSpeculative;
         }
-        if (_speculativeReconciler.Reconcile(existingSpeculative, parsed, address)) {
-            return existingSpeculative;
+        if (_speculativeReconciler.Reconcile(existingSpeculative, parsed, address) is { } observed) {
+            return observed;
         }
         // Signatures differ: run the full uniqueness check (signature reduction against
         // previous instructions) so we reuse an existing node when possible.
@@ -132,23 +117,23 @@ public class InstructionsFeeder : IClearable {
     /// instruction parsed from memory. This is the graph-driven counterpart to the promote-on-parse
     /// path in <see cref="ParseCheckingExistingSpeculative"/>; both live here so reconciliation has a
     /// single owning class rather than being split between the two feeders.
-    /// Returns <c>true</c> when the node was promoted and the caller should keep executing it;
-    /// <c>false</c> when it was swept, diverged, or speculation is disabled and the caller should use
-    /// the live node instead.
+    /// Returns the observed survivor the caller must execute when the node was reconciled and
+    /// promoted; <c>null</c> when it was swept, diverged, or speculation is disabled and the caller
+    /// should use the live node instead.
     /// </summary>
-    public bool TryPromoteStaleSpeculativeNode(CfgInstruction speculativeGraphNode, CfgInstruction liveInstruction) {
+    public CfgInstruction? TryReconcileStaleSpeculativeNode(CfgInstruction speculativeGraphNode, CfgInstruction liveInstruction) {
         // GetInstructionFromMemory already reconciled the memory-matching variant at this address on
         // its way here. Only reconcile when this specific variant survived that pass (still indexed);
         // otherwise it was already resolved and there is nothing left to do.
         if (_speculativeReconciler is null || !NodeIndex.Contains(speculativeGraphNode)) {
-            return false;
+            return null;
         }
         return _speculativeReconciler.Reconcile(speculativeGraphNode, liveInstruction, liveInstruction.Address);
     }
     internal CfgInstruction ParseAndSetAsCurrent(SegmentedAddress address) {
         CfgInstruction parsed = ParseEnsuringUnique(address);
         CommitObserved(parsed);
-        _speculativeExplorer?.ExploreFrom(parsed);
+        Explorer?.ExploreFrom(parsed);
         return parsed;
     }
 

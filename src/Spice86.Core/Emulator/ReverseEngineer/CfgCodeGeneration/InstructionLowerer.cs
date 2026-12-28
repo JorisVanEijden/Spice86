@@ -1,17 +1,22 @@
 namespace Spice86.Core.Emulator.ReverseEngineer.CfgCodeGeneration;
 
+using Spice86.Core.Emulator.CPU;
 using Spice86.Core.Emulator.CPU.CfgCpu.Ast;
 using Spice86.Core.Emulator.CPU.CfgCpu.Ast.Instruction;
 using Spice86.Core.Emulator.CPU.CfgCpu.Ast.Instruction.ControlFlow;
 using Spice86.Core.Emulator.CPU.CfgCpu.Ast.Operations;
 using Spice86.Core.Emulator.CPU.CfgCpu.Ast.Value;
 using Spice86.Core.Emulator.CPU.CfgCpu.Ast.Value.Constant;
+using Spice86.Core.Emulator.CPU.CfgCpu.Ast.Visitor;
+using Spice86.Core.Emulator.CPU.CfgCpu.ControlFlowGraph;
 using Spice86.Core.Emulator.CPU.CfgCpu.ParsedInstruction;
 using Spice86.Core.Emulator.CPU.Exceptions;
 using Spice86.Core.Emulator.CPU.Registers;
+using Spice86.Core.Emulator.InterruptHandlers.Common.Callback;
+using Spice86.Core.Emulator.InterruptHandlers.Common.Contracts;
+using Spice86.Core.Emulator.ReverseEngineer.FunctionPartitioning.Model;
 using Spice86.Core.Emulator.ReverseEngineer.CfgCodeGeneration.Ast;
 using Spice86.Core.Emulator.ReverseEngineer.CfgCodeGeneration.Model;
-using Spice86.Core.Emulator.ReverseEngineer.CfgCodeGeneration.Model.Plan;
 using Spice86.Shared.Emulator.Memory;
 
 using System.Linq;
@@ -27,29 +32,28 @@ using CfgSelectorNode = Spice86.Core.Emulator.CPU.CfgCpu.ParsedInstruction.SelfM
 /// <see cref="TransferEmitter"/>. Printing the result is <see cref="CSharpStatementPrinter"/>'s job.
 /// </summary>
 internal sealed class InstructionLowerer : IAstVisitor<IVisitableAstNode> {
-    private MethodPlan? _currentMethod;
-
     /// <summary>
     /// Constructs a lowerer wired with the CFG-aware services it consults when lowering control-flow nodes:
-    /// the generation context and the transfer-lowering service.
+    /// the generation context, the transfer-lowering service, the hardware interrupt effect builder
+    /// and the effect the emitted event checks assume.
     /// </summary>
-    public InstructionLowerer(CfgGeneratorContext context, TransferEmitter transferEmitter) {
+    public InstructionLowerer(CfgGeneratorContext context, TransferEmitter transferEmitter,
+        HardwareInterruptEffectBuilder effectBuilder, CallEffect hardwareInterruptEffect) {
         Context = context;
         Transfer = transferEmitter;
+        _effectBuilder = effectBuilder;
+        HardwareInterruptEffect = hardwareInterruptEffect;
     }
 
     private CfgGeneratorContext Context { get; }
 
     private TransferEmitter Transfer { get; }
 
-    private MethodPlan CurrentMethod => _currentMethod
-        ?? throw new InvalidOperationException("No current method is set; call SetCurrentMethod before lowering control-flow nodes.");
+    private readonly HardwareInterruptEffectBuilder _effectBuilder;
 
-    /// <summary>
-    /// Sets the partition method whose body is currently being lowered. The control-flow lowering consults it
-    /// (label resolution, goto-vs-fallthrough decisions, next-emitted-node ordering).
-    /// </summary>
-    public void SetCurrentMethod(MethodPlan method) => _currentMethod = method;
+    /// <summary>The effect the emitted <c>CheckExternalEvents</c> calls assume for the program's
+    /// hardware interrupt handlers.</summary>
+    internal CallEffect HardwareInterruptEffect { get; }
 
     // ----------------------------------------------------------------------------------------------------
     // Per-instruction driving entry. The lowering itself is uniform Accept dispatch; this method only adds
@@ -57,37 +61,47 @@ internal sealed class InstructionLowerer : IAstVisitor<IVisitableAstNode> {
     // ----------------------------------------------------------------------------------------------------
 
     /// <summary>
-    /// Lowers the body of an instruction whose execution AST is rooted at <paramref name="node"/> through the
-    /// AST's own <c>Accept</c> dispatch, then appends the fallthrough transfer
-    /// (<see cref="TransferEmitter.EmitFallthroughIfNeeded"/>) unless the body already terminates control flow.
+    /// Lowers the body of an instruction for IR lifting: the division tag when the body matches, otherwise
+    /// plain <c>Accept</c> lowering, then the after-check and the fallthrough transfer. No rewrites run:
+    /// the IR passes own every rewrite.
     /// </summary>
-    public BlockNode LowerInstructionBody(CfgInstruction instruction, IVisitableAstNode node, bool emitExternalEventCheckAfter) {
-        BlockNode body = DivisionPattern.TryMatch(node, instruction.Address) is DivisionPattern division
-            ? Sequence(new DivisionNode(division))
-            : Sequence(node.Accept(this));
-        // Skip the fallthrough transfer when the node owns its control flow, or when the lowered body already
-        // diverges (e.g. a CPUID/throw node lowering to a `throw`): appending a fallthrough after a diverging
-        // body would be unreachable code (CS0162).
+    /// <param name="node">The instruction's execution AST.</param>
+    public BlockNode LowerForIr(CfgInstruction instruction, IVisitableAstNode node, bool emitExternalEventCheckAfter) {
+        IVisitableAstNode body = DivisionPattern.TryMatch(node, instruction.Address) is DivisionPattern division ? new DivisionNode(division) : node.Accept(this);
         if (TerminatesControlFlow(node) || !CompletesNormallyVisitor.CompletesNormally(body)) {
-            return body;
+            return Sequence(body);
         }
         IVisitableAstNode eventCheck = Empty();
         if (emitExternalEventCheckAfter) {
-            eventCheck = new CheckExternalEventsNode(new SegmentedAddress(instruction.Address.Segment, (ushort)instruction.NextInMemoryAddress32.Offset));
+            eventCheck = new CheckExternalEventsNode(new SegmentedAddress(instruction.Address.Segment, (ushort)instruction.NextInMemoryAddress32.Offset), HardwareInterruptEffect);
         }
-        return Sequence(body, eventCheck, Transfer.EmitFallthroughIfNeeded(instruction, CurrentMethod));
+        return Sequence(body, eventCheck, Transfer.EmitFallthroughIfNeeded(instruction));
     }
 
     private static bool TerminatesControlFlow(IVisitableAstNode node) =>
         NodeContainsControlFlow(node) || node is InvalidInstructionNode;
 
-    private static bool NodeContainsControlFlow(IVisitableAstNode node) => node switch {
-        BlockNode blockNode => blockNode.Statements.Any(NodeContainsControlFlow),
-        IfElseNode ifElseNode => NodeContainsControlFlow(ifElseNode.TrueCase) || NodeContainsControlFlow(ifElseNode.FalseCase),
-        JumpNearNode or JumpFarNode or CallNearNode or CallFarNode or InterruptCallNode or CallbackNode
-            or ReturnNearNode or ReturnFarNode or ReturnInterruptNode => true,
-        _ => false
-    };
+    private static bool NodeContainsControlFlow(IVisitableAstNode node) {
+        Stack<IVisitableAstNode> pending = new();
+        pending.Push(node);
+        while (pending.Count > 0) {
+            switch (pending.Pop()) {
+                case BlockNode blockNode:
+                    foreach (IVisitableAstNode statement in blockNode.Statements) {
+                        pending.Push(statement);
+                    }
+                    break;
+                case IfElseNode ifElseNode:
+                    pending.Push(ifElseNode.TrueCase);
+                    pending.Push(ifElseNode.FalseCase);
+                    break;
+                case JumpNearNode or JumpFarNode or CallNearNode or CallFarNode or InterruptCallNode
+                    or CallbackNode or ReturnNearNode or ReturnFarNode or ReturnInterruptNode:
+                    return true;
+            }
+        }
+        return false;
+    }
 
     // ----------------------------------------------------------------------------------------------------
     // Control-flow visit methods. These consult the CFG generation context and the transfer emitter.
@@ -95,67 +109,142 @@ internal sealed class InstructionLowerer : IAstVisitor<IVisitableAstNode> {
 
     public IVisitableAstNode VisitJumpNearNode(JumpNearNode node) {
         if (TryGetConstantWord(node.Ip) is ushort offset) {
-            return Transfer.Emit(Context.ResolveEdge(node.Instruction, InstructionSuccessorType.Normal,
-                new SegmentedAddress(node.Instruction.Address.Segment, offset)), CurrentMethod);
+            return EmitConstantJump(node.Instruction, new SegmentedAddress(node.Instruction.Address.Segment, offset));
         }
 
         return BuildNearRuntimeDispatch(node.Instruction, node.Ip, "jump",
-            edge => Transfer.Emit(edge, CurrentMethod));
+            edge => Transfer.Emit(edge));
     }
 
     public IVisitableAstNode VisitJumpFarNode(JumpFarNode node) {
         ushort? segment = TryGetConstantWord(node.TargetAddress.Segment);
         ushort? offset = TryGetConstantWord(node.TargetAddress.Offset);
         if (segment is not null && offset is not null) {
-            return Transfer.Emit(Context.ResolveEdge(node.Instruction, InstructionSuccessorType.Normal,
-                new SegmentedAddress(segment.Value, offset.Value)), CurrentMethod);
+            return EmitConstantJump(node.Instruction, new SegmentedAddress(segment.Value, offset.Value));
         }
 
         return BuildFarRuntimeDispatch(node.Instruction, node.TargetAddress.Segment, node.TargetAddress.Offset, "jump",
-            // forceSameMethodGoto: far dispatch is a flat chain of sibling `if`s with the untested-target
-            // throw as the next sibling (unlike the near switch, whose `break` exits past the construct to
-            // the next node). An empty matched branch would fall through the remaining checks into that
-            // throw, so the adjacency-fallthrough optimization cannot apply here.
-            edge => Transfer.Emit(edge, CurrentMethod, forceSameMethodGoto: true));
+            // Every matched branch ends with its own transfer, so it never falls through to the trailing untested-target failure.
+            edge => Transfer.Emit(edge));
     }
 
     public IVisitableAstNode VisitCallNearNode(CallNearNode node) {
-        string helperName = node.CallBitWidth == BitWidth.WORD_16 ? "NearCall" : "NearCall32";
         if (TryGetConstantWord(node.TargetIp) is not ushort targetOffset) {
             CallContinuation runtimeContinuation = Context.ResolveCallContinuation(node.Instruction);
+            DetourBeforeReturnListNode? detours = Transfer.ObservedDetoursBeforeReturnList(node.Instruction, runtimeContinuation);
             return BuildNearRuntimeDispatch(node.Instruction, node.TargetIp, "call",
-                edge => CallBranchBody(node.Instruction, runtimeContinuation, helperName, edge, isFarCall: false, forceSameMethodGoto: false));
+                edge => CallBranchBody(node.Instruction, runtimeContinuation, CallDistance.Near, node.CallBitWidth, edge, detours));
         }
 
-        ResolvedCfgEdge targetEdge = Context.ResolveEdge(node.Instruction, InstructionSuccessorType.Normal,
-            new SegmentedAddress(node.Instruction.Address.Segment, targetOffset));
-        return Transfer.EmitCallHelperAndContinuation(helperName, node.Instruction, Transfer.FunctionReference(targetEdge), CurrentMethod);
+        SegmentedAddress targetAddress = new SegmentedAddress(node.Instruction.Address.Segment, targetOffset);
+        if (TryResolveConstantTarget(node.Instruction, targetAddress) is not ResolvedCfgEdge targetEdge) {
+            return UntestedMessages.Call(node.Instruction.Address);
+        }
+        return Transfer.EmitCallHelperAndContinuation(CallDistance.Near, node.CallBitWidth, node.Instruction, targetEdge, null);
     }
 
     public IVisitableAstNode VisitCallFarNode(CallFarNode node) {
-        string helperName = node.CallBitWidth == BitWidth.WORD_16 ? "FarCall" : "FarCall32";
         ushort? targetSegment = TryGetConstantWord(node.TargetAddress.Segment);
         ushort? targetOffset = TryGetConstantWord(node.TargetAddress.Offset);
         if (targetSegment is null || targetOffset is null) {
             CallContinuation runtimeContinuation = Context.ResolveCallContinuation(node.Instruction);
-            return BuildFarRuntimeDispatch(node.Instruction, node.TargetAddress.Segment, node.TargetAddress.Offset, "call",
-                edge => CallBranchBody(node.Instruction, runtimeContinuation, helperName, edge, isFarCall: true, forceSameMethodGoto: true));
+            return BuildFarCallDispatch(node.Instruction, node.TargetAddress.Segment, node.TargetAddress.Offset,
+                CallDistance.Far, node.CallBitWidth, runtimeContinuation);
         }
 
         SegmentedAddress targetAddress = new SegmentedAddress(targetSegment.Value, targetOffset.Value);
-        ResolvedCfgEdge targetEdge = Context.ResolveEdge(node.Instruction, InstructionSuccessorType.Normal, targetAddress);
-        return Transfer.EmitCallHelperAndContinuation(helperName, node.Instruction, Transfer.FunctionReference(targetEdge), CurrentMethod, farCallTargetCs: targetSegment.Value);
+        if (TryResolveConstantTarget(node.Instruction, targetAddress) is not ResolvedCfgEdge targetEdge) {
+            return UntestedMessages.Call(node.Instruction.Address);
+        }
+        return Transfer.EmitCallHelperAndContinuation(CallDistance.Far, node.CallBitWidth, node.Instruction, targetEdge, targetSegment.Value);
+    }
+
+    /// <summary>
+    /// A direct jump transfers along its CFG edge. Discovery leaves no edge when the target was never reached
+    /// and could not be decoded (for example a never-taken arm jumping into data), so that jump fails as
+    /// untested at run time.
+    /// </summary>
+    private IVisitableAstNode EmitConstantJump(CfgInstruction instruction, SegmentedAddress targetAddress) {
+        if (TryResolveConstantTarget(instruction, targetAddress) is ResolvedCfgEdge edge) {
+            return Transfer.Emit(edge);
+        }
+        return UntestedMessages.Jump(instruction.Address);
     }
 
     public IVisitableAstNode VisitInterruptCallNode(InterruptCallNode node) {
         CallContinuation continuation = Context.ResolveCallContinuation(node.Instruction);
+        if (!HardwareInterruptEffectBuilder.TransferTargets(node.Instruction).Any()) {
+            return UntestedMessages.Interrupt(node.Instruction.Address);
+        }
         SegmentedAddress expectedReturn = continuation.ExpectedReturnAddress;
-        return Sequence(
-            new MethodCallNode(null, "InterruptCall",
+        ExplicitCastNode vector = new(DataType.UINT8, node.VectorNumber);
+        (InterruptSiteKind kind, InterruptServiceVector? service) =
+            ClassifyInterruptSite(node, continuation);
+        if (kind == InterruptSiteKind.ProgramHandler
+            && _effectBuilder.ProgramHandlerOf(node.Instruction) is { } handler) {
+            List<IVisitableAstNode> handlerArguments = [
                 new SegmentVariableNode(expectedReturn.Segment),
                 new OffsetLiteralNode(expectedReturn.Offset),
-                new ExplicitCastNode(DataType.UINT8, node.VectorNumber)),
-            Transfer.EmitPostCallContinuation(node.Instruction, continuation, CurrentMethod));
+                vector,
+                new SegmentVariableNode(handler.Entry.Address.Segment),
+                new OffsetLiteralNode(handler.Entry.Address.Offset),
+                new MethodGroupNode(Context.GetMethodName(handler.Partition),
+                    Context.GetEntryLoadOffset(handler.Partition, handler.Entry.Node),
+                    Context.GetEntries(handler.Partition).Count == 1)];
+            Transfer.RecordDetoursBeforeReturn(expectedReturn, null,
+                Transfer.DetoursBeforeReturnList(handler.Partition, continuation));
+            return Sequence(
+                new ProgramInterruptCallHelperNode(handlerArguments.ToArray(), handler.Effect, HardwareInterruptEffect),
+                Transfer.EmitPostCallContinuation(node.Instruction, continuation));
+        }
+        List<IVisitableAstNode> callArguments = [
+            new SegmentVariableNode(expectedReturn.Segment),
+            new OffsetLiteralNode(expectedReturn.Offset),
+            vector];
+        List<IVisitableAstNode> elsewhereArguments = [
+            new SegmentVariableNode(expectedReturn.Segment),
+            new OffsetLiteralNode(expectedReturn.Offset),
+            vector,
+            Transfer.RedirectedAddressList(continuation)];
+        Transfer.RecordDetoursBeforeReturn(expectedReturn, null,
+            Transfer.ObservedDetoursBeforeReturnList(node.Instruction, continuation));
+        return Sequence(
+            Transfer.EmitCallWithRedirectedDispatch(node.Instruction, continuation,
+                new InterruptCallHelperNode(kind, service, null, callArguments.ToArray()),
+                new InterruptCallReturnedElsewhereHelperNode(elsewhereArguments.ToArray())),
+            Transfer.EmitPostCallContinuation(node.Instruction, continuation));
+    }
+
+    /// <summary>
+    /// How the <c>int</c> site ends up printed. The site is typed only when discovery observed at
+    /// least one target and every observed target is the installed stub of the call's vector;
+    /// anything else keeps the untyped <c>InterruptCall</c> with the reason as its kind.
+    /// </summary>
+    private (InterruptSiteKind Kind, InterruptServiceVector? Service) ClassifyInterruptSite(
+        InterruptCallNode node, CallContinuation continuation) {
+        if (continuation.RedirectedContinuationEdges.Count != 0) {
+            return (InterruptSiteKind.RedirectedReturn, null);
+        }
+        if (HardwareInterruptEffectBuilder.InterruptVectorOf(node.Instruction) is not { } vectorNumber) {
+            return (InterruptSiteKind.NotObserved, null);
+        }
+        List<SegmentedAddress> targets = HardwareInterruptEffectBuilder
+            .TransferTargets(node.Instruction).Select(target => target.Address).ToList();
+        return ClassifyObservedSite(Context.Program.Inputs.HardwareInterrupts, vectorNumber, targets);
+    }
+
+    private static (InterruptSiteKind Kind, InterruptServiceVector? Service) ClassifyObservedSite(
+        HardwareInterruptSetup setup, byte vectorNumber, List<SegmentedAddress> targets) {
+        bool anyInstalled = targets.Any(target =>
+            setup.InstalledInterruptHandlerAddresses.Contains(target));
+        if (!anyInstalled) {
+            return (InterruptSiteKind.ProgramHandler, null);
+        }
+        if (!setup.ServiceVectors.TryGetValue(vectorNumber, out InterruptServiceVector? service)
+            || targets.Any(target => target != service.StubAddress)) {
+            return (InterruptSiteKind.Hooked, null);
+        }
+        return (InterruptSiteKind.BuiltInNotAnalysed, service);
     }
 
     public IVisitableAstNode VisitCallbackNode(CallbackNode node) {
@@ -165,20 +254,31 @@ internal sealed class InstructionLowerer : IAstVisitor<IVisitableAstNode> {
         IVisitableAstNode callback = movedTargets.Count == 0
             ? EmitDirectCallback(node)
             : BuildCallbackTargetDispatch(node, movedTargets);
+        if (TryGetConstantWord(node.CallbackNumber) is ushort callbackNumber
+            && Context.Program.Inputs.HardwareInterrupts.CallbackDescriptions.TryGetValue(
+                callbackNumber, out string? description)) {
+            callback = Sequence(new CommentNode(description), callback);
+        }
         return Sequence(
             callback,
-            Transfer.EmitFallthroughIfNeeded(node.Instruction, CurrentMethod));
+            Transfer.EmitFallthroughIfNeeded(node.Instruction));
     }
 
     /// <summary>
     /// Lowers a callback whose handler kept CS:IP at the callback during discovery: a direct
     /// <c>Callback</c> call that returns into the emitted fallthrough.
     /// </summary>
-    private static MethodCallNode EmitDirectCallback(CallbackNode node) =>
-        new(null, "Callback",
+    private MethodCallNode EmitDirectCallback(CallbackNode node) {
+        ServiceContract? contract = null;
+        if (TryGetConstantWord(node.CallbackNumber) is ushort callbackNumber) {
+            Context.Program.Inputs.HardwareInterrupts.CallbackContracts
+                .TryGetValue(callbackNumber, out contract);
+        }
+        return new CallbackHelperNode(contract,
             new SegmentVariableNode(node.Instruction.Address.Segment),
             new OffsetLiteralNode(node.Instruction.Address.Offset),
             new ExplicitCastNode(DataType.UINT16, node.CallbackNumber));
+    }
 
     /// <summary>
     /// Lowers a callback whose handler moved CS:IP during discovery (DOS EXEC, terminate, TSR): run the
@@ -187,17 +287,30 @@ internal sealed class InstructionLowerer : IAstVisitor<IVisitableAstNode> {
     /// reachable only when the handler kept CS:IP at the callback.
     /// </summary>
     private IVisitableAstNode BuildCallbackTargetDispatch(CallbackNode node, IReadOnlyList<ResolvedCfgEdge> movedTargets) {
+        ResolvedCfgEdge? fallthrough = Context.TryResolveEdge(node.Instruction, InstructionSuccessorType.Normal,
+            node.Instruction.NextInMemoryAddress32.ToSegmentedAddress());
+        bool internalProgram = TryGetConstantWord(node.CallbackNumber) == CallbackNumbers.InternalProgram;
         List<IVisitableAstNode> targets = [];
         foreach (ResolvedCfgEdge edge in movedTargets
                      .OrderBy(edge => edge.Target.Address.Segment)
                      .ThenBy(edge => edge.Target.Address.Offset)) {
+            IVisitableAstNode transfer = Transfer.Emit(edge, csHoldsTarget: true);
+            if (internalProgram && fallthrough is { } resume
+                && !ReferenceEquals(Context.GetPartition(resume.Target), Context.GetPartition(edge.Target))
+                && Context.GetEntries(Context.GetPartition(edge.Target)).Any(entry =>
+                    ReferenceEquals(entry.Node, edge.Target) && entry.Kind == CfgCodePartitionEntryKind.ExecChildEntry)) {
+                transfer = new ReturnNode(new MethodCallNode(null, nameof(CSharpOverrideHelper.RunInternalProgramChild),
+                    new SegmentVariableNode(resume.Target.Address.Segment),
+                    new OffsetLiteralNode(resume.Target.Address.Offset),
+                    Transfer.FunctionReference(edge), Transfer.FunctionReference(resume)));
+            }
             targets.Add(new IfElseNode(
-                AddressEquals(new SegmentRegisterNode((int)SegmentRegisterIndex.CsIndex), new InstructionPointerNode(), edge.Target.Address),
-                Sequence(Transfer.Emit(edge, CurrentMethod, forceSameMethodGoto: true)),
+                TransferEmitter.AddressEquals(new SegmentRegisterNode((int)SegmentRegisterIndex.CsIndex), new InstructionPointerNode(), edge.Target.Address),
+                Sequence(transfer),
                 Empty()));
         }
         targets.Add(UntestedMessages.CallbackTarget(node.Instruction.Address));
-        MethodCallValueNode movedCsIp = new(DataType.BOOL, null, "CallbackMovedCsIp",
+        MethodCallValueNode movedCsIp = new CallbackMovedCsIpHelperNode(
             new SegmentVariableNode(node.Instruction.Address.Segment),
             new OffsetLiteralNode(node.Instruction.Address.Offset),
             new ExplicitCastNode(DataType.UINT16, node.CallbackNumber));
@@ -222,12 +335,12 @@ internal sealed class InstructionLowerer : IAstVisitor<IVisitableAstNode> {
                      .Select(entry => entry.Value)) {
             ResolvedCfgEdge edge = new(selectorNode, target, InstructionSuccessorType.Normal,
                 Context.FindTransfer(selectorNode, target, InstructionSuccessorType.Normal)?.Kind);
-            MethodCallValueNode signatureMatches = new(DataType.BOOL, null, "SelectorSignatureMatches",
+            MethodCallValueNode signatureMatches = new SignatureMatchesHelperNode(
                 new SegmentVariableNode(selectorNode.Address.Segment),
                 new OffsetLiteralNode(selectorNode.Address.Offset),
                 new SignatureFieldNode(Context.GetSignatureField(target)));
             items.Add(new IfElseNode(signatureMatches,
-                Sequence(Transfer.Emit(edge, CurrentMethod, forceSameMethodGoto: true)),
+                Sequence(Transfer.Emit(edge)),
                 Empty()));
         }
         items.Add(UntestedMessages.CodeVariant(selectorNode.Address));
@@ -235,12 +348,15 @@ internal sealed class InstructionLowerer : IAstVisitor<IVisitableAstNode> {
     }
 
     // ----------------------------------------------------------------------------------------------------
-    // Conditional control flow. VisitIfElseNode owns the one irreducible orchestration: a MoveIpNextNode
-    // fallthrough arm must exclude the *other* arm's target, context a single arm cannot see, so the two arms
-    // are composed here rather than each lowering itself in isolation.
+    // Conditional control flow. Both arms of a control-flow conditional are lowered to explicit transfers;
+    // FallthroughGotoRemover later drops the arm that reaches the next node and negates the condition when the
+    // taken arm is the one that became empty.
     // ----------------------------------------------------------------------------------------------------
 
     public IVisitableAstNode VisitIfElseNode(IfElseNode node) {
+        if (IsSetInterruptShadow(node.TrueCase) && IsEmpty(node.FalseCase)) {
+            return Empty();
+        }
         if (!NodeContainsControlFlow(node)) {
             // Pure data conditional (ternary-like): an empty false arm renders no `else`.
             return new IfElseNode(node.Condition, Sequence(node.TrueCase.Accept(this)), Sequence(node.FalseCase.Accept(this)));
@@ -252,25 +368,7 @@ internal sealed class InstructionLowerer : IAstVisitor<IVisitableAstNode> {
 
         IVisitableAstNode trueArm = LowerConditionalArm(instruction, node.TrueCase);
         IVisitableAstNode falseArm = LowerConditionalArm(instruction, node.FalseCase);
-
-        if (!IsEmpty(trueArm)) {
-            return new IfElseNode(node.Condition, trueArm, falseArm);
-        }
-
-        // The taken arm is empty (e.g. a fallthrough that is the next emitted node). Emit only the
-        // remaining arm under the negated condition rather than an empty `if` with a populated `else`.
-        if (!IsEmpty(falseArm)) {
-            return new IfElseNode(NegatedCondition(node.Condition), falseArm, Empty());
-        }
-
-        return Empty();
-    }
-
-    private static ValueNode NegatedCondition(ValueNode condition) {
-        if (condition is UnaryOperationNode { UnaryOperation: UnaryOperation.NOT } notNode) {
-            return notNode.Value;
-        }
-        return new UnaryOperationNode(DataType.BOOL, UnaryOperation.NOT, condition);
+        return new IfElseNode(node.Condition, trueArm, falseArm);
     }
 
     private static CfgInstruction? FindArmInstruction(IfElseNode node) =>
@@ -280,6 +378,17 @@ internal sealed class InstructionLowerer : IAstVisitor<IVisitableAstNode> {
         CfgInstructionNode instructionNode => instructionNode.Instruction,
         BlockNode blockNode => blockNode.Statements.Select(FindArmInstruction).FirstOrDefault(found => found is not null),
         _ => null
+    };
+
+    /// <summary>
+    /// Whether <paramref name="node"/> only sets <c>State.InterruptShadowing</c>: the <c>if (!InterruptFlag)</c> form comes
+    /// from <c>sti</c> and the plain node from <c>mov ss</c> / <c>pop ss</c> / <c>lss</c>. Generated code drops it: its event checks
+    /// never read the flag, which would only reach the interpreter stale when control returns to it.
+    /// </summary>
+    private static bool IsSetInterruptShadow(IVisitableAstNode node) => node switch {
+        SetInterruptShadowNode => true,
+        BlockNode { Statements: [IVisitableAstNode single] } => IsSetInterruptShadow(single),
+        _ => false
     };
 
     /// <summary>
@@ -295,37 +404,26 @@ internal sealed class InstructionLowerer : IAstVisitor<IVisitableAstNode> {
     };
 
     private IVisitableAstNode LowerConditionalNearJumpArm(JumpNearNode node) {
-        if (TryGetConstantWord(node.Ip) is ushort offset) {
-            // Constant target: transfer to the observed edge when discovery traversed it. When the taken
-            // branch was never observed but its target block was discovered in this same partition, synthesize
-            // the edge and emit a normal goto rather than failing: only the edge is untested, not the target.
+        if (TryGetConstantWord(node.Ip) is not null) {
+            // Constant target: transfer along the CFG edge, or fail as untested when discovery (observed or
+            // speculative) never produced it.
             if (TryResolveNearJump(node) is ResolvedCfgEdge edge) {
-                return Transfer.Emit(edge, CurrentMethod);
-            }
-            SegmentedAddress targetAddress = new(node.Instruction.Address.Segment, offset);
-            if (Context.TryResolveSamePartitionBlockEntry(node.Instruction, targetAddress) is ResolvedCfgEdge blockEntryEdge) {
-                return Transfer.Emit(blockEntryEdge, CurrentMethod);
+                return Transfer.Emit(edge);
             }
             return UntestedMessages.Jump(node.Instruction.Address);
         }
         return BuildNearRuntimeDispatch(node.Instruction, node.Ip, "jump",
-            edge => Transfer.Emit(edge, CurrentMethod));
+            edge => Transfer.Emit(edge));
     }
 
     /// <summary>
-    /// Lowers a <see cref="MoveIpNextNode"/> fallthrough arm. The fallthrough target is, by construction, the
-    /// instruction that statically follows the conditional in memory, so it is resolved directly against that
-    /// address. When that edge was never observed during discovery (the conditional was always taken) but the
-    /// following block was discovered in this same partition, the edge is synthesized and lowered as a normal
-    /// goto; only when no such block exists does the generated code fail as untested.
+    /// Lowers a <see cref="MoveIpNextNode"/> fallthrough arm: the CFG edge to the instruction that statically follows
+    /// the conditional in memory, or a <c>FailAsUntested</c> throw when discovery never produced that edge.
     /// </summary>
     private IVisitableAstNode LowerFallthroughArm(CfgInstruction instruction) {
         SegmentedAddress fallthroughAddress = instruction.NextInMemoryAddress32.ToSegmentedAddress();
         if (TryResolveConstantTarget(instruction, fallthroughAddress) is ResolvedCfgEdge edge) {
-            return Transfer.Emit(edge, CurrentMethod, allowCallOutContinuation: true);
-        }
-        if (Context.TryResolveSamePartitionBlockEntry(instruction, fallthroughAddress) is ResolvedCfgEdge blockEntryEdge) {
-            return Transfer.Emit(blockEntryEdge, CurrentMethod);
+            return Transfer.Emit(edge, allowCallOutContinuation: true);
         }
         return UntestedMessages.ConditionalFallthrough(instruction.Address);
     }
@@ -359,7 +457,8 @@ internal sealed class InstructionLowerer : IAstVisitor<IVisitableAstNode> {
         ExplicitCastNode switchValue = new(DataType.UINT16, target);
         List<SwitchSection> sections = edges.OrderBy(edge => edge.Target.Address.Offset)
             .Select(edge => Section(edge.Target.Address.Offset, bodyForEdge(edge))).ToList();
-        return new SwitchNode(switchValue, sections, Sequence(UntestedMessages.NearTarget(targetKind, switchValue, instruction.Address)));
+        return new SwitchNode(switchValue, sections,
+            Sequence(UntestedMessages.NearTarget(targetKind, switchValue, instruction.Address)));
     }
 
     private IVisitableAstNode BuildFarRuntimeDispatch(CfgInstruction instruction, ValueNode segment, ValueNode offset, string targetKind,
@@ -371,10 +470,9 @@ internal sealed class InstructionLowerer : IAstVisitor<IVisitableAstNode> {
         VariableDeclarationNode offsetDeclaration = new(DataType.UINT16, "targetOffset", offset);
         List<IVisitableAstNode> items = [segmentDeclaration, offsetDeclaration];
         foreach (ResolvedCfgEdge edge in edges.OrderBy(edge => edge.Target.Address.Segment).ThenBy(edge => edge.Target.Address.Offset)) {
-            // The matched branch must transfer explicitly (the body uses forceSameMethodGoto) so it never
-            // falls through to the trailing untested-target failure even when the target is the next node.
+            // Every matched branch ends with its own transfer, so it never falls through to the trailing untested-target failure.
             items.Add(new IfElseNode(
-                AddressEquals(segmentDeclaration.Reference, offsetDeclaration.Reference, edge.Target.Address),
+                TransferEmitter.AddressEquals(segmentDeclaration.Reference, offsetDeclaration.Reference, edge.Target.Address),
                 Sequence(bodyForEdge(edge)),
                 Empty()));
         }
@@ -383,14 +481,61 @@ internal sealed class InstructionLowerer : IAstVisitor<IVisitableAstNode> {
     }
 
     /// <summary>
-    /// Builds the <c>segment == expectedSegment && offset == 0xOffset</c> test a far dispatch uses to recognize
-    /// one observed target.
+    /// Lowers a far call through a runtime target: a single observed target keeps an <c>if</c> / <c>else</c>
+    /// that only calls it and whose <c>else</c> is the untested-target failure; two or more targets become a
+    /// <c>switch</c> on the 32-bit segmented address <c>(segment &lt;&lt; 16) | offset</c> with one section
+    /// per target that only calls it and the untested-target failure as the default. Every target shares the
+    /// call continuation, so it follows the dispatch once instead of ending each arm.
     /// </summary>
-    private static ValueNode AddressEquals(ValueNode segment, ValueNode offset, SegmentedAddress expected) =>
-        new BinaryOperationNode(DataType.BOOL,
-            new BinaryOperationNode(DataType.BOOL, segment, BinaryOperation.EQUAL, new SegmentVariableNode(expected.Segment)),
-            BinaryOperation.LOGICAL_AND,
-            new BinaryOperationNode(DataType.BOOL, offset, BinaryOperation.EQUAL, new OffsetLiteralNode(expected.Offset)));
+    private IVisitableAstNode BuildFarCallDispatch(CfgInstruction instruction, ValueNode segment, ValueNode offset,
+        CallDistance distance, BitWidth width, CallContinuation continuation) {
+        if (!TryGetObservedDispatchEdges(instruction, "far call", out IReadOnlyList<ResolvedCfgEdge> edges, out IVisitableAstNode failure)) {
+            return failure;
+        }
+        DetourBeforeReturnListNode? detours = Transfer.ObservedDetoursBeforeReturnList(instruction, continuation);
+        VariableDeclarationNode segmentDeclaration = new(DataType.UINT16, "targetSegment", segment);
+        VariableDeclarationNode offsetDeclaration = new(DataType.UINT16, "targetOffset", offset);
+        if (edges.Count == 1) {
+            ResolvedCfgEdge only = edges[0];
+            return Sequence(segmentDeclaration, offsetDeclaration,
+                new IfElseNode(
+                    TransferEmitter.AddressEquals(segmentDeclaration.Reference, offsetDeclaration.Reference, only.Target.Address),
+                    Sequence(Transfer.EmitCallWithRedirectedDispatch(instruction, continuation,
+                        Transfer.CallHelper(distance, width, continuation.ExpectedReturnAddress,
+                            Transfer.FunctionReference(only), only.Target.Address.Segment, true, continuation, detours),
+                        Transfer.CallHelperReturnedElsewhere(distance, width, continuation.ExpectedReturnAddress,
+                            Transfer.FunctionReference(only), only.Target.Address.Segment, continuation, detours))),
+                    Sequence(UntestedMessages.FarTarget("call", segmentDeclaration.Reference,
+                        offsetDeclaration.Reference, instruction.Address))),
+                Transfer.EmitPostCallContinuation(instruction, continuation));
+        }
+        ExplicitCastNode switchValue = new(DataType.UINT32,
+            new BinaryOperationNode(DataType.INT32,
+                new BinaryOperationNode(DataType.INT32, segmentDeclaration.Reference, BinaryOperation.LEFT_SHIFT,
+                    new ConstantNode(DataType.INT32, 16)),
+                BinaryOperation.BITWISE_OR,
+                offsetDeclaration.Reference));
+        List<SwitchSection> sections = [];
+        HashSet<uint> seen = [];
+        foreach (ResolvedCfgEdge edge in edges.OrderBy(edge => edge.Target.Address.Segment).ThenBy(edge => edge.Target.Address.Offset)) {
+            uint key = ((uint)edge.Target.Address.Segment << 16) | edge.Target.Address.Offset;
+            if (!seen.Add(key)) {
+                throw new InvalidOperationException(
+                    $"Far call dispatch at {instruction.Address} has two edges to {edge.Target.Address}.");
+            }
+            sections.Add(Section(key,
+                Sequence(Transfer.EmitCallWithRedirectedDispatch(instruction, continuation,
+                    Transfer.CallHelper(distance, width, continuation.ExpectedReturnAddress,
+                        Transfer.FunctionReference(edge), edge.Target.Address.Segment, false, continuation, detours),
+                    Transfer.CallHelperReturnedElsewhere(distance, width, continuation.ExpectedReturnAddress,
+                        Transfer.FunctionReference(edge), edge.Target.Address.Segment, continuation, detours)))));
+        }
+        SwitchNode dispatch = new(switchValue, sections,
+            Sequence(UntestedMessages.FarTarget("call", segmentDeclaration.Reference, offsetDeclaration.Reference,
+                instruction.Address)));
+        return Sequence(segmentDeclaration, offsetDeclaration, dispatch,
+            Transfer.EmitPostCallContinuation(instruction, continuation));
+    }
 
     /// <summary>
     /// Resolves the observed normal successor edges that an indirect (computed) jump or call dispatches over.
@@ -411,11 +556,12 @@ internal sealed class InstructionLowerer : IAstVisitor<IVisitableAstNode> {
     }
 
     private IVisitableAstNode CallBranchBody(CfgInstruction instruction, CallContinuation continuation,
-        string helperName, ResolvedCfgEdge edge, bool isFarCall, bool forceSameMethodGoto) {
-        ushort? targetCs = isFarCall ? edge.Target.Address.Segment : null;
+        CallDistance distance, BitWidth width, ResolvedCfgEdge edge, DetourBeforeReturnListNode? detours) {
         return Sequence(
-            Transfer.CallHelper(helperName, continuation.ExpectedReturnAddress, Transfer.FunctionReference(edge), targetCs),
-            Transfer.EmitPostCallContinuation(instruction, continuation, CurrentMethod, forceSameMethodGoto: forceSameMethodGoto));
+            Transfer.EmitCallWithRedirectedDispatch(instruction, continuation,
+                Transfer.CallHelper(distance, width, continuation.ExpectedReturnAddress, Transfer.FunctionReference(edge), null, false, continuation, detours),
+                Transfer.CallHelperReturnedElsewhere(distance, width, continuation.ExpectedReturnAddress, Transfer.FunctionReference(edge), null, continuation, detours)),
+            Transfer.EmitPostCallContinuation(instruction, continuation));
     }
 
     private static ushort? TryGetConstantWord(IVisitableAstNode node) => node switch {
@@ -436,7 +582,32 @@ internal sealed class InstructionLowerer : IAstVisitor<IVisitableAstNode> {
     public IVisitableAstNode VisitWhileNode(WhileNode node) =>
         new WhileNode(node.Condition, Sequence(node.Body.Accept(this)));
 
-    public IVisitableAstNode VisitHltNode(HltNode node) => new ReturnNode(new MethodCallNode(null, "Hlt"));
+    public IVisitableAstNode VisitWhileWithExitNode(WhileWithExitNode node) =>
+        new WhileNode(node.Condition, Sequence(node.Body.Accept(this), new IfElseNode(node.ExitCondition, new BlockNode(new BreakNode()), Empty())));
+
+    /// <summary>
+    /// An HLT whose fallthrough was observed halts the CPU until the hardware interrupt that resumes it:
+    /// the lowered code sets the halted state and loops on the regular external event check at the resume
+    /// address, so the generator sees a regular loop. Every other HLT exits the program. The fallthrough
+    /// itself is the normal one, added by <see cref="LowerForIr"/>.
+    /// </summary>
+    public IVisitableAstNode VisitHltNode(HltNode node) {
+        CfgInstruction instruction = node.Instruction;
+        if (!HasFallthrough(instruction)) {
+            return new ReturnNode(new HltHelperNode());
+        }
+        HaltedValueNode halted = new HaltedValueNode();
+        return Sequence(
+            new BinaryOperationNode(DataType.BOOL, halted, BinaryOperation.ASSIGN, new ConstantNode(DataType.BOOL, 1)),
+            new WhileNode(halted, Sequence(new CheckExternalEventsNode(
+                new SegmentedAddress(instruction.Address.Segment, (ushort)instruction.NextInMemoryAddress32.Offset),
+                HardwareInterruptEffect))));
+    }
+
+    /// <summary>True when discovery observed the HLT falling through to the next address in memory.</summary>
+    private bool HasFallthrough(CfgInstruction instruction) =>
+        Context.TryResolveEdge(instruction, InstructionSuccessorType.Normal,
+            instruction.NextInMemoryAddress32.ToSegmentedAddress()) is not null;
 
     public IVisitableAstNode VisitInvalidInstructionNode(InvalidInstructionNode node) =>
         new ThrowNode(node.CpuException.GetType(), node.CpuException.Message);
@@ -447,21 +618,23 @@ internal sealed class InstructionLowerer : IAstVisitor<IVisitableAstNode> {
     public IVisitableAstNode VisitThrowNode(ThrowNode node) => node;
 
     public IVisitableAstNode VisitReturnNearNode(ReturnNearNode node) =>
-        new ReturnNode(RetCall(node.RetBitWidth == BitWidth.WORD_16 ? "NearRet" : "NearRet32", node.BytesToPop));
+        new ReturnNode(RetCall(CallDistance.Near, node.RetBitWidth, node.BytesToPop));
 
     public IVisitableAstNode VisitReturnFarNode(ReturnFarNode node) =>
-        new ReturnNode(RetCall(node.RetBitWidth == BitWidth.WORD_16 ? "FarRet" : "FarRet32", node.BytesToPop));
+        new ReturnNode(RetCall(CallDistance.Far, node.RetBitWidth, node.BytesToPop));
 
     public IVisitableAstNode VisitReturnInterruptNode(ReturnInterruptNode node) =>
-        new ReturnNode(new MethodCallNode(null, "InterruptRet"));
+        new InterruptReturnNode(node.OperandSize);
 
     public IVisitableAstNode VisitInstructionNode(InstructionNode node) => throw Unsupported(node);
 
-    private static MethodCallNode RetCall(string helperName, IVisitableAstNode bytesToPop) {
+    public IVisitableAstNode VisitStackRangeCheckNode(StackRangeCheckNode node) => throw Unsupported(node);
+
+    private static MethodCallNode RetCall(CallDistance distance, BitWidth width, IVisitableAstNode bytesToPop) {
         if (bytesToPop is ConstantNode { Value: 0 }) {
-            return new MethodCallNode(null, helperName);
+            return new ProcedureReturnHelperNode(distance, width);
         }
-        return new MethodCallNode(null, helperName, new ExplicitCastNode(DataType.UINT16, bytesToPop));
+        return new ProcedureReturnHelperNode(distance, width, new ExplicitCastNode(DataType.UINT16, bytesToPop));
     }
 
     // ----------------------------------------------------------------------------------------------------
@@ -478,7 +651,9 @@ internal sealed class InstructionLowerer : IAstVisitor<IVisitableAstNode> {
     public IVisitableAstNode VisitConstantNode(ConstantNode node) => node;
     public IVisitableAstNode VisitNearAddressNode(NearAddressNode node) => node;
     public IVisitableAstNode VisitBinaryOperationNode(BinaryOperationNode node) => node;
+    public IVisitableAstNode VisitSetInterruptShadowNode(SetInterruptShadowNode node) => Empty();
     public IVisitableAstNode VisitUnaryOperationNode(UnaryOperationNode node) => node;
+    public IVisitableAstNode VisitConditionalValueNode(ConditionalValueNode node) => node;
     public IVisitableAstNode VisitTypeConversionNode(TypeConversionNode node) => node;
     public IVisitableAstNode VisitFlagRegisterNode(FlagRegisterNode node) => node;
     public IVisitableAstNode VisitCpuFlagNode(CpuFlagNode node) => node;

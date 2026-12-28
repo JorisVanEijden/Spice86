@@ -183,13 +183,15 @@ public class DosMemoryManager {
     /// <param name="strategy">The strategy value from BX.</param>
     /// <returns>Whether the strategy was accepted.</returns>
     public bool TrySetAllocationStrategy(ushort strategy) {
-        // DOSBox accepts and preserves all bits outside the low six-bit fit-type field.
-        if ((strategy & 0x3F) > MaxValidFitType) {
+        if (!IsValidAllocationStrategy(strategy)) {
             return false;
         }
         _allocationStrategy = strategy;
         return true;
     }
+
+    // DOSBox accepts and preserves all bits outside the low six-bit fit-type field.
+    internal static bool IsValidAllocationStrategy(ushort strategy) => (strategy & 0x3F) <= MaxValidFitType;
 
     /// <summary>
     /// Allocates a memory block of the specified size. Returns <c>null</c> if no memory block could be found to fit the requested size.
@@ -833,6 +835,58 @@ public class DosMemoryManager {
     }
 
     /// <summary>
+    /// Merges a freed block into its free predecessor MCB in the same chain, so that freeing a
+    /// block does not leave a split free region behind. Last-fit allocation carves from the end of
+    /// a free block, which leaves the free remainder as the freed block's predecessor.
+    /// </summary>
+    /// <returns>The MCB to use as the coalescing base: the merged predecessor when one was free,
+    /// otherwise the block itself.</returns>
+    private DosMemoryControlBlock JoinFreePredecessorBlock(DosMemoryControlBlock block) {
+        DosMemoryControlBlock? predecessor = FindPredecessorInChain(_start, block);
+        if (predecessor is null && _umbChainStart is not null) {
+            predecessor = FindPredecessorInChain(_umbChainStart, block);
+        }
+
+        if (predecessor is not null && predecessor.IsFree) {
+            JoinContiguousBlocks(predecessor, block);
+            return predecessor;
+        }
+
+        return block;
+    }
+
+    /// <summary>
+    /// Finds the MCB that immediately precedes <paramref name="block"/> in the chain starting at
+    /// <paramref name="start"/>.
+    /// </summary>
+    /// <returns>The preceding MCB, or null when <paramref name="block"/> starts the chain or is
+    /// not in it.</returns>
+    private static DosMemoryControlBlock? FindPredecessorInChain(DosMemoryControlBlock start, DosMemoryControlBlock block) {
+        DosMemoryControlBlock? current = start;
+        while (current is not null && !current.IsLast && current.BaseAddress != block.BaseAddress) {
+            // A corrupted MCB (for example the fake 0xFFFF size marker) can make the chain link
+            // point back to the same block, so stop the scan on invalid blocks or links that do
+            // not advance instead of looping forever.
+            if (!current.IsValid) {
+                return null;
+            }
+
+            DosMemoryControlBlock? next = current.GetNextOrDefault();
+            if (next is null || next.BaseAddress == current.BaseAddress) {
+                return null;
+            }
+
+            if (next.BaseAddress == block.BaseAddress) {
+                return current;
+            }
+
+            current = next;
+        }
+
+        return null;
+    }
+
+    /// <summary>
     /// Split the block:
     /// <ul>
     /// <li>If size is more than the block size => error, returns false</li>
@@ -1066,7 +1120,8 @@ public class DosMemoryManager {
         }
 
         block.SetFree();
-        JoinBlocks(_start, true);
+        DosMemoryControlBlock mergeBase = JoinFreePredecessorBlock(block);
+        JoinBlocks(mergeBase, true);
         LogMemoryGraphic($"FreeEnvironmentBlock - freed env:{ConvertUtils.ToHex16(environmentSegment)} owner:{ConvertUtils.ToHex16(ownerPspSegment)}");
         return true;
     }

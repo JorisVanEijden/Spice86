@@ -64,7 +64,6 @@ internal sealed class EmulatorMcpTools {
         Converters = { new JsonStringEnumConverter() }
     };
     private static readonly string ScreenshotDirectory = Path.Join(Path.GetTempPath(), "spice86-mcp-screenshots");
-    private static readonly TimeSpan StepCompletionTimeout = TimeSpan.FromSeconds(2);
     private readonly EmulatorMcpServices _services;
 
     public EmulatorMcpTools(EmulatorMcpServices services) => _services = services;
@@ -109,12 +108,8 @@ internal sealed class EmulatorMcpTools {
         bool shouldResumeOnCommandEnd = false;
         try {
             EnsureToolEnabled(toolName);
-            if (autoPause && !_services.PauseHandler.IsPaused) {
-                _services.PauseHandler.RequestPause($"to process MCP tool '{toolName}'");
-                if (!WaitUntilPaused(StepCompletionTimeout)) {
-                    throw new InvalidOperationException($"Timed out waiting to pause before running tool '{toolName}'");
-                }
-                shouldResumeOnCommandEnd = true;
+            if (autoPause) {
+                shouldResumeOnCommandEnd = _services.PauseHandler.RequestPauseAndWait($"to process MCP tool '{toolName}'");
             }
 
             return Success(action());
@@ -127,6 +122,10 @@ internal sealed class EmulatorMcpTools {
         } catch (FormatException ex) {
             return Error(ex.Message);
         } catch (OverflowException ex) {
+            return Error(ex.Message);
+        } catch (IOException ex) {
+            return Error(ex.Message);
+        } catch (UnauthorizedAccessException ex) {
             return Error(ex.Message);
         } finally {
             if (shouldResumeOnCommandEnd) {
@@ -491,6 +490,18 @@ internal sealed class EmulatorMcpTools {
         return null;
     }
 
+    [McpServerTool(Name = "dump_all", UseStructuredContent = true), Description("Write the recorded data to the dump folder, like the GDB command 'monitor dumpall': CPU registers, memory dump, ASM listing, CFG blocks, CFG partitions, CFG reload file, execution flow, generated C# overrides and project, Ghidra symbols and breakpoints. When code overrides are active, the CFG files, execution flow and generated C# are skipped. The emulator is paused while the files are written and resumes afterwards if it was running. No parameters. Returns the folder the files were written to.")]
+    public CallToolResult DumpAll() {
+        return ExecuteTool(() => {
+            lock (_services.ToolsLock) {
+                _services.EmulatorStateSerializer.EmulationStateDataWriter.Write();
+                return new DumpAllResponse {
+                    Folder = _services.EmulatorStateSerializer.EmulatorStateSerializationFolder.Folder
+                };
+            }
+        });
+    }
+
     [McpServerTool(Name = "read_io_port", UseStructuredContent = true), Description("Read a byte from an x86 IO port (0-65535). Returns the port number and byte value.")]
     public CallToolResult ReadIoPort(int port) {
         return ExecuteTool(() => {
@@ -551,32 +562,6 @@ internal sealed class EmulatorMcpTools {
                 return new EmulatorControlResponse {
                     Success = true,
                     Message = $"Keyboard event sent: {parsedKey} {action}"
-                };
-            }
-        });
-    }
-
-    [McpServerTool(Name = "send_mouse_packet", UseStructuredContent = true), Description("Send raw PS/2 AUX bytes to the mouse controller as a hex string (1-8 bytes, no separators). For a standard 3-byte packet, use SSXXYY: SS=status byte, XX=X delta, YY=Y delta. Status byte bit layout: bit0=left button, bit1=right button, bit2=middle button, bit3=always 1 for a normal packet header, bit4=X sign, bit5=Y sign, bit6=X overflow, bit7=Y overflow. XX and YY are signed 8-bit deltas (two's complement). Examples: 080000 (no movement, no button), 090100 (left button + X=+1), 08FF00 (X=-1).")]
-    public CallToolResult SendMousePacket([StringSyntax("Hexadecimal")] string packetData) {
-        return ExecuteTool(() => {
-            lock (_services.ToolsLock) {
-                Intel8042Controller? controller = _services.Intel8042Controller;
-                if (controller == null) {
-                    throw new InvalidOperationException("PS/2 controller is not available");
-                }
-
-                byte[] bytes = ParseHexData(packetData);
-                if (bytes.Length > 8) {
-                    throw new ArgumentException("Mouse packet must be 1-8 bytes", nameof(packetData));
-                }
-
-                foreach (byte packetByte in bytes) {
-                    controller.AddAuxByte(packetByte);
-                }
-
-                return new EmulatorControlResponse {
-                    Success = true,
-                    Message = $"Mouse packet sent ({bytes.Length} byte(s))"
                 };
             }
         });
@@ -1255,13 +1240,7 @@ internal sealed class EmulatorMcpTools {
         bool shouldResume = false;
         try {
             EnsureToolEnabled("screenshot");
-            if (!_services.PauseHandler.IsPaused) {
-                _services.PauseHandler.RequestPause("to process MCP tool 'screenshot'");
-                if (!WaitUntilPaused(StepCompletionTimeout)) {
-                    return Error("Timed out waiting to pause before taking screenshot");
-                }
-                shouldResume = true;
-            }
+            shouldResume = _services.PauseHandler.RequestPauseAndWait("to process MCP tool 'screenshot'");
 
             lock (_services.ToolsLock) {
                 VideoFrameInfo info = _services.VgaRenderer.FrameInfo;
@@ -1343,11 +1322,8 @@ internal sealed class EmulatorMcpTools {
     public CallToolResult PauseEmulator() {
         return ExecuteTool(() => {
             lock (_services.ToolsLock) {
-                if (_services.PauseHandler.IsPaused) {
-                    return new EmulatorControlResponse { Success = true, Message = "Already paused" };
-                }
-                _services.PauseHandler.RequestPause("MCP server request");
-                return new EmulatorControlResponse { Success = true, Message = "Paused" };
+                bool initiated = _services.PauseHandler.RequestPauseAndWait("MCP server request");
+                return new EmulatorControlResponse { Success = true, Message = initiated ? "Paused" : "Already paused" };
             }
         });
     }
@@ -1357,7 +1333,7 @@ internal sealed class EmulatorMcpTools {
     public CallToolResult ResumeEmulator() {
         return ExecuteTool(() => {
             lock (_services.ToolsLock) {
-                if (!_services.PauseHandler.IsPaused) {
+                if (!_services.PauseHandler.IsPauseRequested) {
                     return new EmulatorControlResponse { Success = true, Message = "Already running" };
                 }
                 _services.PauseHandler.Resume();
@@ -1371,7 +1347,7 @@ internal sealed class EmulatorMcpTools {
     public CallToolResult Go() {
         return ExecuteTool(() => {
             lock (_services.ToolsLock) {
-                if (!_services.PauseHandler.IsPaused) {
+                if (!_services.PauseHandler.IsPauseRequested) {
                     return new EmulatorControlResponse { Success = true, Message = "Already running" };
                 }
                 _services.PauseHandler.Resume();
@@ -1386,10 +1362,7 @@ internal sealed class EmulatorMcpTools {
         return ExecuteTool(() => {
             lock (_services.ToolsLock) {
                 if (!_services.PauseHandler.IsPaused) {
-                    _services.PauseHandler.RequestPause("Step requested while running");
-                    if (!WaitUntilPaused(StepCompletionTimeout)) {
-                        throw new InvalidOperationException("Timed out waiting to pause before stepping.");
-                    }
+                    _services.PauseHandler.RequestPauseAndWait("Step requested while running");
                 }
                 DebuggerStepHelper.SetupStepIntoBreakpoint(
                     _services.BreakpointsManager, _services.State,
@@ -1620,28 +1593,13 @@ internal sealed class EmulatorMcpTools {
         throw new InvalidOperationException($"{context}: {errorCode}");
     }
 
-    private bool WaitUntilPaused(TimeSpan timeout) {
-        Stopwatch stopwatch = Stopwatch.StartNew();
-        while (stopwatch.Elapsed < timeout) {
-            if (_services.PauseHandler.IsPaused) {
-                return true;
-            }
-            System.Threading.Thread.Sleep(1);
-        }
-
-        return _services.PauseHandler.IsPaused;
-    }
-
     [McpManualControl]
     [McpServerTool(Name = "step_over", UseStructuredContent = true), Description("Step over one instruction. For CALL or INT, runs until the return address; otherwise single-steps. Requires nextAddress (physical = CS*16+IP + instruction length) and isCallOrInterrupt.")]
     public CallToolResult StepOver(uint nextAddress, bool isCallOrInterrupt) {
         return ExecuteTool(() => {
             lock (_services.ToolsLock) {
                 if (!_services.PauseHandler.IsPaused) {
-                    _services.PauseHandler.RequestPause("Step over requested while running");
-                    if (!WaitUntilPaused(StepCompletionTimeout)) {
-                        throw new InvalidOperationException("Timed out waiting to pause before stepping over.");
-                    }
+                    _services.PauseHandler.RequestPauseAndWait("Step over requested while running");
                 }
                 if (isCallOrInterrupt) {
                     DebuggerStepHelper.SetupStepOverBreakpoint(_services.BreakpointsManager, nextAddress,
@@ -2018,7 +1976,7 @@ internal sealed class EmulatorMcpTools {
                 }
 
                 string id = _services.GetNextBreakpointId().ToString();
-                Action<BreakPoint> onReached = _ => {
+                Action<BreakPoint, long> onReached = (_, _) => {
                     _services.PauseHandler.RequestPause($"MCP Breakpoint {id} hit");
                 };
 

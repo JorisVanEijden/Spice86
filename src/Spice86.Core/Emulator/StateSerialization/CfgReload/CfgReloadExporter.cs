@@ -5,6 +5,9 @@ using Spice86.Core.Emulator.CPU.CfgCpu.ControlFlowGraph;
 using Spice86.Core.Emulator.CPU.CfgCpu.Feeder;
 using Spice86.Core.Emulator.CPU.CfgCpu.ParsedInstruction;
 using Spice86.Core.Emulator.CPU.CfgCpu.ParsedInstruction.SelfModifying;
+using Spice86.Core.Emulator.LoadableFile;
+using Spice86.Core.Emulator.Memory;
+using Spice86.Core.Emulator.ReverseEngineer;
 using Spice86.Core.Emulator.ReverseEngineer.Graph;
 using Spice86.Shared.Emulator.Memory;
 
@@ -24,7 +27,8 @@ internal sealed class CfgReloadExporter {
     /// When <paramref name="poisonSet"/> is provided, includes poisoned addresses in the dump for
     /// monotonic persistence across runs.
     /// </summary>
-    public CfgReloadDump Export(ExecutionContextManager contextManager, HashSet<SegmentedAddress>? poisonSet) {
+    public CfgReloadDump Export(ExecutionContextManager contextManager, HashSet<SegmentedAddress>? poisonSet,
+        ChangedMemorySnapshot changedMemory, RecordedRunFacts recordedRunFacts) {
         HashSet<ICfgNode> reachable = TraverseReachableNodes(contextManager);
 
         List<CfgReloadNodeInfo> nodes = new();
@@ -66,6 +70,22 @@ internal sealed class CfgReloadExporter {
                 .ToArray()
             : null;
 
+        string[]? hardwareInterruptDeliveries = contextManager.HardwareInterruptDeliveries is { Count: > 0 } deliveries
+            ? deliveries
+                .Select(delivery => $"{delivery.Vector:X2}={delivery.Target}")
+                .OrderBy(s => s, StringComparer.Ordinal)
+                .ToArray()
+            : null;
+
+        string[]? terminateResumeTargets = recordedRunFacts.TerminateResumeTargets is { Count: > 0 } targets
+            ? targets.Select(address => address.ToString())
+                .OrderBy(s => s, StringComparer.Ordinal)
+                .ToArray()
+            : null;
+
+        string[]? watchedAreas = ChangedMemorySnapshot.SerializeRanges(changedMemory.WatchedAreas);
+        string[]? changedRanges = ChangedMemorySnapshot.SerializeRanges(changedMemory.ChangedRanges);
+
         return new CfgReloadDump {
             IdAllocatorNext = maxId + 1,
             EntryPoints = entryPoints,
@@ -74,7 +94,13 @@ internal sealed class CfgReloadExporter {
                 .OrderBy(e => e.From).ThenBy(e => e.To).ThenBy(e => e.Type, StringComparer.Ordinal)
                 .ToArray(),
             Blocks = blockInfos.OrderBy(b => b.Id).ToArray(),
-            PoisonedAddresses = poisonedAddresses
+            PoisonedAddresses = poisonedAddresses,
+            HardwareInterruptDeliveries = hardwareInterruptDeliveries,
+            TerminateResumeTargets = terminateResumeTargets,
+            ProgramSetCurrentPsp = recordedRunFacts.ProgramSetCurrentPsp,
+            MouseUserSubroutineRegistered = recordedRunFacts.MouseUserSubroutineRegistered,
+            WatchedAreas = watchedAreas,
+            ChangedRanges = changedRanges
         };
     }
 
@@ -90,13 +116,19 @@ internal sealed class CfgReloadExporter {
 
     private static CfgReloadNodeInfo BuildInstructionInfo(CfgInstruction instruction) {
         string sigHex = SigHex.Encode(instruction.Signature.SignatureValue);
+        string[]? returnJumpTargets = instruction.ReturnJumpTargets is { Count: > 0 } targets
+            ? targets.Select(address => address.ToString())
+                .OrderBy(s => s, StringComparer.Ordinal)
+                .ToArray()
+            : null;
         return new CfgReloadNodeInfo {
             Id = instruction.Id,
             Type = CfgReloadNodeType.Instruction,
             Addr = instruction.Address.ToString(),
             Bytes = sigHex,
             MaxSucc = instruction.MaxSuccessorsCount,
-            Speculative = instruction.IsSpeculative ? true : null
+            Speculative = instruction.IsSpeculative ? true : null,
+            ReturnJumpTargets = returnJumpTargets
         };
     }
 

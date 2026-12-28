@@ -7,11 +7,13 @@ using Spice86.Core.Emulator.Memory;
 using Spice86.Core.Emulator.OperatingSystem.Devices;
 using Spice86.Core.Emulator.OperatingSystem.Enums;
 using Spice86.Core.Emulator.OperatingSystem.Structures;
+using Spice86.Core.Emulator.VM.Clock;
 using Spice86.Shared.Emulator.Errors;
 using Spice86.Shared.Emulator.Memory;
 using Spice86.Shared.Interfaces;
 using Spice86.Shared.Utils;
 
+using System.Collections.Immutable;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using System.Text;
@@ -65,9 +67,23 @@ public class DosFileManager {
     /// </summary>
     public VirtualFileBase?[] OpenFiles { get; } = new VirtualFileBase[0xFF];
 
+    /// <summary>
+    /// Closes every file DOS currently has open, releasing the host file handles
+    /// so the host files can be deleted on Windows.
+    /// </summary>
+    public void CloseAllOpenFiles() {
+        foreach (VirtualFileBase? openFile in OpenFiles) {
+            if (openFile is not null) {
+                openFile.Close();
+            }
+        }
+    }
+
     private readonly byte[] _jobFileTableReferenceCounts = new byte[0xFF];
+    private readonly uint[] _characterDevicePositions = new uint[0xFF];
 
     private readonly IList<IVirtualDevice> _dosVirtualDevices;
+    private readonly IEmulatedClock _emulatedClock;
 
     /// <summary>
     /// Initializes a new instance.
@@ -77,14 +93,17 @@ public class DosFileManager {
     /// <param name="dosDriveManager">The class used to manage folders mounted as DOS drives.</param>
     /// <param name="loggerService">The logger service implementation.</param>
     /// <param name="dosVirtualDevices">The virtual devices from the DOS kernel.</param>
+    /// <param name="emulatedClock">The emulated clock stamped on files the DOS creates.</param>
     public DosFileManager(IMemory memory, DosStringDecoder dosStringDecoder,
-        DosDriveManager dosDriveManager, ILogger loggerService, IList<IVirtualDevice> dosVirtualDevices) {
+        DosDriveManager dosDriveManager, ILogger loggerService, IList<IVirtualDevice> dosVirtualDevices,
+        IEmulatedClock emulatedClock) {
         _loggerService = loggerService;
         _dosStringDecoder = dosStringDecoder;
         _driveManager = dosDriveManager;
         _memory = memory;
         _dosDriveManager = dosDriveManager;
         _dosVirtualDevices = dosVirtualDevices;
+        _emulatedClock = emulatedClock;
     }
 
     /// <summary>
@@ -158,6 +177,28 @@ public class DosFileManager {
     }
 
     /// <summary>
+    /// Flushes a file's buffered data without closing it or changing its position.
+    /// Character devices have no file data to commit.
+    /// </summary>
+    /// <param name="fileHandle">The system file table handle.</param>
+    /// <returns>The operation result, or an invalid-handle error if the handle is not open.</returns>
+    /// <exception cref="UnrecoverableException">If the host OS refuses to flush the file.</exception>
+    public DosFileOperationResult CommitFile(ushort fileHandle) {
+        VirtualFileBase? file = GetOpenFile(fileHandle);
+        if (file is null) {
+            return FileNotOpenedError(fileHandle);
+        }
+        if (file is DosFile dosFile) {
+            try {
+                dosFile.Flush();
+            } catch (IOException e) {
+                throw new UnrecoverableException("IOException while committing file", e);
+            }
+        }
+        return DosFileOperationResult.NoValue();
+    }
+
+    /// <summary>
     /// Creates a file and returns the handle to the file.
     /// </summary>
     /// <param name="fileName">The target file name.</param>
@@ -205,6 +246,7 @@ public class DosFileManager {
 
             testFileStream = File.Create(newHostFilePath);
             File.SetAttributes(newHostFilePath, (FileAttributes)fileAttribute);
+            SetFileTimesToEmulatedClock(newHostFilePath);
         } catch (IOException e) {
             if (_loggerService.IsEnabled(LogLevel.Warning)) {
                 _loggerService.LogWarning(e, "Error while creating a file using a handle with {FileName} and {FileAttribute}",
@@ -216,6 +258,15 @@ public class DosFileManager {
         }
 
         return OpenFileInternal(fileName, newHostFilePath, FileAccessMode.ReadWrite);
+    }
+
+    /// <summary>Stamps a host file the DOS just created with the emulated DOS clock, so DOS-visible
+    /// file date and time follow the emulated time like a real DOS file timestamp.</summary>
+    /// <param name="hostFilePath">Path of the host file to stamp.</param>
+    private void SetFileTimesToEmulatedClock(string hostFilePath) {
+        DateTime dosNow = _emulatedClock.CurrentDateTime.UtcDateTime;
+        File.SetCreationTimeUtc(hostFilePath, dosNow);
+        File.SetLastWriteTimeUtc(hostFilePath, dosNow);
     }
 
     /// <summary>
@@ -372,6 +423,220 @@ public class DosFileManager {
             }
         }
         return DosFileOperationResult.LogError(DosErrorCode.PathNotFound);
+    }
+
+    /// <summary>
+    /// Lists the find first / find next searches that have not ended, in search ID order.
+    /// </summary>
+    internal ImmutableArray<DosFileSearchState> CaptureFileSearches() {
+        return _activeFileSearches
+            .OrderBy(static pair => pair.Key)
+            .Select(static pair => new DosFileSearchState(pair.Key, pair.Value.FileSpec, pair.Value.Index,
+                pair.Value.SearchAttributes, pair.Value.IsFcbSearch))
+            .ToImmutableArray();
+    }
+
+    /// <summary>
+    /// Replaces the searches that have not ended with the given ones.
+    /// </summary>
+    internal void RestoreFileSearches(ImmutableArray<DosFileSearchState> searches) {
+        _activeFileSearches.Clear();
+        foreach (DosFileSearchState search in searches) {
+            _activeFileSearches.Add(search.SearchId, new FileSearchPrivateData(search.FileSpec, search.Index,
+                search.SearchAttributes, search.IsFcbSearch));
+        }
+    }
+
+    /// <summary>
+    /// Captures the open file table: the device or disk file in each slot, the positions and the reference counts.
+    /// </summary>
+    /// <remarks>
+    /// Data the program wrote and the host did not get yet is written to the host files, so a copy of them made
+    /// after the capture is complete. Data read ahead is dropped, as a restored file has none. The state of batch
+    /// files, such as their redirections, and the memory ranges the files were loaded in are not part of the state.
+    /// </remarks>
+    /// <returns>The captured state. It holds no host handle and no host path outside the mounted drives.</returns>
+    /// <exception cref="InvalidOperationException">
+    /// A slot holds a file that <see cref="RestoreOpenFiles"/> could not open again: it is closed, no path on a
+    /// mounted drive leads to it (its disk was changed, or it was renamed or deleted), or it is neither a disk file
+    /// nor a device of the DOS kernel.
+    /// </exception>
+    /// <exception cref="IOException">The host refused the data the program wrote.</exception>
+    /// <exception cref="UnauthorizedAccessException">The host denied access to a file it had to write to.</exception>
+    public DosOpenFilesState CaptureOpenFiles() {
+        List<DosFile> diskFiles = new();
+        ImmutableArray<DosDiskFileState>.Builder diskFileStates = ImmutableArray.CreateBuilder<DosDiskFileState>();
+        ImmutableArray<DosOpenFileSlotState>.Builder slots = ImmutableArray.CreateBuilder<DosOpenFileSlotState>();
+        for (int i = 0; i < OpenFiles.Length; i++) {
+            if (OpenFiles[i] is not VirtualFileBase openFile) {
+                continue;
+            }
+            byte slot = (byte)i;
+            string? deviceName = null;
+            int? diskFileIndex = null;
+            if (openFile is DosFile diskFile) {
+                int index = diskFiles.IndexOf(diskFile);
+                if (index < 0) {
+                    index = diskFiles.Count;
+                    diskFiles.Add(diskFile);
+                    diskFileStates.Add(CaptureDiskFile(slot, diskFile));
+                }
+                diskFileIndex = index;
+            } else if (ReferenceEquals(FindDevice(openFile.Name), openFile)) {
+                deviceName = openFile.Name;
+            } else {
+                throw new InvalidOperationException(
+                    $"Slot {slot} of the open file table holds '{openFile.Name}', which is not a DOS device or disk file.");
+            }
+            slots.Add(new DosOpenFileSlotState(slot, deviceName, diskFileIndex, GetHandleReferenceCount(slot),
+                _characterDevicePositions[slot]));
+        }
+        FlushDiskFiles();
+        return new DosOpenFilesState(diskFileStates.ToImmutable(), slots.ToImmutable());
+    }
+
+    /// <summary>
+    /// Replaces the open file table with a captured one. The captured disk files are opened again from the mounted
+    /// drives, and all the disk files open before the call are closed.
+    /// </summary>
+    /// <remarks>
+    /// The content of the files is not restored. A caller that restores host files calls
+    /// <see cref="CloseAllOpenFiles"/>, then restores the host files, then calls this method, and runs no emulated
+    /// code in between. Otherwise, data the program wrote and the host did not get yet is written over the restored
+    /// content. Files are never created, and a file changed on the host is opened as it is. The same drives must
+    /// be mounted as at capture.
+    /// </remarks>
+    /// <param name="state">State captured by <see cref="CaptureOpenFiles"/>.</param>
+    /// <exception cref="InvalidOperationException">
+    /// A captured file or device is missing, the content of a file from a disk image or a memory drive changed, the
+    /// host refuses to open a file or to take the data written to one, or the state is not valid. The open file table and the files in it stay as they are, except that written
+    /// data may have reached the host and data read ahead may have been dropped.
+    /// </exception>
+    public void RestoreOpenFiles(DosOpenFilesState state) {
+        List<DosFile> diskFiles = new();
+        VirtualFileBase[] slotFiles;
+        bool isReady = false;
+        try {
+            CheckOpenFilesState(state);
+            FlushDiskFiles();
+            foreach (DosDiskFileState diskFile in state.DiskFiles) {
+                DosFile reopened = ReopenDiskFile(diskFile);
+                diskFiles.Add(reopened);
+                reopened.Position = diskFile.Position;
+            }
+            slotFiles = state.Slots.Select(slot => GetSlotFile(slot, diskFiles)).ToArray();
+            isReady = true;
+        } catch (Exception e) when (e is InvalidOperationException or IOException or ArgumentException
+            or UnauthorizedAccessException) {
+            throw new InvalidOperationException($"The open files cannot be restored: {e.Message}", e);
+        } finally {
+            if (!isReady) {
+                CloseDiskFiles(diskFiles);
+            }
+        }
+
+        DosFile[] replacedFiles = OpenFiles.OfType<DosFile>().Distinct().ToArray();
+        for (int i = 0; i < OpenFiles.Length; i++) {
+            SetOpenFile((ushort)i, null);
+        }
+        for (int i = 0; i < slotFiles.Length; i++) {
+            DosOpenFileSlotState slot = state.Slots[i];
+            SetOpenFile(slot.Slot, slotFiles[i]);
+            _jobFileTableReferenceCounts[slot.Slot] = slot.ReferenceCount;
+            _characterDevicePositions[slot.Slot] = slot.DevicePosition;
+        }
+        CloseDiskFiles(replacedFiles);
+    }
+
+    private static void CheckOpenFilesState(DosOpenFilesState state) {
+        if (state.DiskFiles.IsDefault || state.Slots.IsDefault) {
+            throw new InvalidOperationException("The state has no list of disk files or no list of slots.");
+        }
+        if (state.DiskFiles.Any(diskFile => diskFile?.Name is null || diskFile.FullDosPath is null)) {
+            throw new InvalidOperationException("A disk file of the state has no name or no path.");
+        }
+        if (state.Slots.DistinctBy(slot => slot.Slot).Count() != state.Slots.Length) {
+            throw new InvalidOperationException("The state holds a slot twice.");
+        }
+        HashSet<int?> usedDiskFiles = state.Slots.Select(slot => slot.DiskFileIndex).ToHashSet();
+        for (int i = 0; i < state.DiskFiles.Length; i++) {
+            if (!usedDiskFiles.Contains(i)) {
+                throw new InvalidOperationException($"No slot uses '{state.DiskFiles[i].FullDosPath}'.");
+            }
+        }
+    }
+
+    private static void CloseDiskFiles(IEnumerable<DosFile> diskFiles) {
+        foreach (DosFile diskFile in diskFiles) {
+            diskFile.Close();
+        }
+    }
+
+    private void FlushDiskFiles() {
+        foreach (DosFile diskFile in OpenFiles.OfType<DosFile>().Where(file => file.CanRead || file.CanWrite)) {
+            diskFile.Flush();
+        }
+    }
+
+    private VirtualFileBase? FindDevice(string name) {
+        return _dosVirtualDevices.OfType<VirtualFileBase>().FirstOrDefault(device => device.IsName(name));
+    }
+
+    private DosDiskFileState CaptureDiskFile(byte slot, DosFile diskFile) {
+        FileAccess access = 0;
+        if (diskFile.CanRead) {
+            access |= FileAccess.Read;
+        }
+        if (diskFile.CanWrite) {
+            access |= FileAccess.Write;
+        }
+        if (access == 0) {
+            throw new InvalidOperationException(
+                $"Slot {slot} of the open file table holds '{diskFile.Name}', which is closed.");
+        }
+        string fullDosPath = _dosDriveManager.GetDosPathToReopen(diskFile) ?? throw new InvalidOperationException(
+            $"Slot {slot} of the open file table holds '{diskFile.Name}', which no path on a mounted drive leads to.");
+        DosDiskFileState state = new(diskFile.Name, fullDosPath, access, diskFile.Position, diskFile.Descriptor,
+            diskFile.Drive, diskFile.DeviceInformation, diskFile.Flags, diskFile.Date, diskFile.Time,
+            diskFile.ComputeContentHash());
+        if (state.ContentHash is not null) {
+            // The disk in the drive can be another one, with a file of the same name.
+            ReopenDiskFile(state).Close();
+        }
+        return state;
+    }
+
+    private DosFile ReopenDiskFile(DosDiskFileState state) {
+        if (state.Position < 0) {
+            throw new InvalidOperationException($"The position of '{state.FullDosPath}' is negative.");
+        }
+        Stream stream = _dosDriveManager.Reopen(state.FullDosPath, state.Access);
+        DosFile diskFile = new(state.Name, state.Descriptor, stream) {
+            Drive = state.Drive,
+            DeviceInformation = state.DeviceInformation,
+            Flags = state.Flags,
+            Date = state.Date,
+            Time = state.Time
+        };
+        if (diskFile.ComputeContentHash() != state.ContentHash) {
+            diskFile.Close();
+            throw new InvalidOperationException($"'{state.FullDosPath}' is not the file that was open.");
+        }
+        return diskFile;
+    }
+
+    private VirtualFileBase GetSlotFile(DosOpenFileSlotState slot, List<DosFile> diskFiles) {
+        if (!IsHandleInRange(slot.Slot)) {
+            throw new InvalidOperationException($"Slot {slot.Slot} is not in the open file table.");
+        }
+        if (slot is { DeviceName: { } deviceName, DiskFileIndex: null }) {
+            return FindDevice(deviceName) ??
+                throw new InvalidOperationException($"There is no DOS device '{deviceName}'.");
+        }
+        if (slot is { DeviceName: null, DiskFileIndex: { } index } && index >= 0 && index < diskFiles.Count) {
+            return diskFiles[index];
+        }
+        throw new InvalidOperationException($"Slot {slot.Slot} does not name one device or one disk file of the state.");
     }
 
     private uint GenerateNewKey() {
@@ -613,6 +878,14 @@ public class DosFileManager {
             return FileNotOpenedError(fileHandle);
         }
 
+        if ((int)originOfMove > (int)SeekOrigin.End) {
+            return DosFileOperationResult.LogError(DosErrorCode.FunctionNumberInvalid);
+        }
+
+        if (file is CharacterDevice) {
+            return SeekCharacterDevice(fileHandle, originOfMove, offset);
+        }
+
         if (_loggerService.IsEnabled(LogLevel.Trace)) {
             _loggerService.LogTrace("Moving in file {FileMove}", file.Name);
         }
@@ -630,6 +903,24 @@ public class DosFileManager {
                 _loggerService.LogError(e, "An error occurred while seeking file {Error}", e);
             }
             return DosFileOperationResult.LogError(DosErrorCode.InvalidHandle);
+        }
+    }
+
+    /// <summary>Moves the file position DOS keeps for a character device in its SFT entry. A device has
+    /// size 0, so a move from the end is relative to 0, like a move from the start.</summary>
+    private DosFileOperationResult SeekCharacterDevice(ushort systemFileTableIndex, SeekOrigin origin, int offset) {
+        uint basePosition = origin == SeekOrigin.Current ? _characterDevicePositions[systemFileTableIndex] : 0;
+        uint newPosition = unchecked(basePosition + (uint)offset);
+        _characterDevicePositions[systemFileTableIndex] = newPosition;
+        return DosFileOperationResult.Value32(newPosition);
+    }
+
+    /// <summary>Adds the transferred byte count to the file position DOS keeps for a character device
+    /// in its SFT entry.</summary>
+    private void AdvanceCharacterDevicePosition(ushort systemFileTableIndex, VirtualFileBase file, int byteCount) {
+        if (file is CharacterDevice && byteCount > 0) {
+            _characterDevicePositions[systemFileTableIndex] =
+                unchecked(_characterDevicePositions[systemFileTableIndex] + (uint)byteCount);
         }
     }
 
@@ -759,6 +1050,7 @@ public class DosFileManager {
         }
 
         if (actualReadLength > 0) {
+            AdvanceCharacterDevicePosition(fileHandle, file, actualReadLength);
             _memory.LoadData(targetAddress, buffer, actualReadLength);
             if (file is DosFile actualFile) {
                 actualFile.AddMemoryRange(new MemoryRange(targetAddress,
@@ -775,6 +1067,65 @@ public class DosFileManager {
     /// <param name="newPath">The new current directory path</param>
     /// <returns>A <see cref="DosFileOperationResult"/> with details about the result of the operation.</returns>
     public DosFileOperationResult SetCurrentDir(string newPath) => _driveManager.SetCurrentDir(newPath);
+
+    /// <summary>
+    /// Canonicalizes <paramref name="dosPath"/> into the fully qualified DOS path returned by
+    /// INT 21h AH=60h: the drive comes from the path or from the current drive, the relative part
+    /// is resolved against the current directory of that drive, and "." and ".." components are
+    /// collapsed against the drive's root.
+    /// </summary>
+    /// <param name="dosPath">Source DOS path, possibly relative and without a drive specification.</param>
+    /// <param name="fullDosPath">The canonical "X:\..." path on success, or <see langword="null"/> on error.</param>
+    /// <returns>A success result with <paramref name="fullDosPath"/> set, a
+    /// <see cref="DosErrorCode.FileNotFound"/> error for an empty path, or an
+    /// <see cref="DosErrorCode.InvalidDrive"/> error for a drive that is not mounted.</returns>
+    public DosFileOperationResult GetTrueName(string dosPath, out string? fullDosPath) {
+        fullDosPath = null;
+        string path = dosPath.Trim();
+        if (path.Length == 0) {
+            return DosFileOperationResult.LogError(DosErrorCode.FileNotFound);
+        }
+        char driveLetter;
+        if (path.Length > 1 && path[1] == DosDriveManager.VolumeSeparatorChar) {
+            driveLetter = char.ToUpperInvariant(path[0]);
+            path = path[2..];
+        } else {
+            driveLetter = _driveManager.CurrentDrive.DriveLetter;
+        }
+        if (!_driveManager.TryGetDrive(driveLetter, out DosDriveBase? drive)) {
+            return DosFileOperationResult.LogError(DosErrorCode.InvalidDrive);
+        }
+        fullDosPath = BuildTrueName(drive, path);
+        return DosFileOperationResult.NoValue();
+    }
+
+    /// <summary>
+    /// Builds the canonical path from the drive and its relative part: the drive's current
+    /// directory followed by the relative part's components, collapsing empty, "." and ".."
+    /// components, with ".." not able to go above the drive's root.
+    /// </summary>
+    /// <param name="drive">Drive the path belongs to.</param>
+    /// <param name="relativePath">Path after the drive specification.</param>
+    /// <returns>The canonical "X:\DIR\..." path.</returns>
+    private static string BuildTrueName(DosDriveBase drive, string relativePath) {
+        List<string> parts = new();
+        foreach (string part in (drive.CurrentDosDirectory + relativePath).Split(_directoryChars)) {
+            if (part.Length == 0 || part == ".") {
+                continue;
+            }
+            if (part == "..") {
+                if (parts.Count > 0) {
+                    parts.RemoveAt(parts.Count - 1);
+                }
+                continue;
+            }
+            parts.Add(part);
+        }
+        if (parts.Count == 0) {
+            return drive.DosVolume + "\\";
+        }
+        return drive.DosVolume + "\\" + string.Join("\\", parts);
+    }
 
     /// <summary>
     /// Sets the segmented address to the DTA.
@@ -805,7 +1156,7 @@ public class DosFileManager {
             return FileNotOpenedError(fileHandle);
         }
 
-        if (file is DosFile dosFile && IsReadOnlyDrive(dosFile.Drive)) {
+        if (file is DosFile dosFile && (IsReadOnlyDrive(dosFile.Drive) || !dosFile.CanWrite)) {
             return DosFileOperationResult.LogError(DosErrorCode.AccessDenied);
         }
 
@@ -822,6 +1173,7 @@ public class DosFileManager {
             throw new UnrecoverableException("IOException while writing file", e);
         }
 
+        AdvanceCharacterDevicePosition(fileHandle, file, writeLength);
         return DosFileOperationResult.Value16(writeLength);
     }
 
@@ -1100,8 +1452,12 @@ public class DosFileManager {
                         break;
                     }
                 case FileAccessMode.WriteOnly:
+                    bool created = !File.Exists(hostFileName);
                     randomAccessFile = File.Open(hostFileName, FileMode.OpenOrCreate,
                         FileAccess.Write, FileShare.ReadWrite);
+                    if (created) {
+                        SetFileTimesToEmulatedClock(hostFileName);
+                    }
                     break;
                 case FileAccessMode.ReadWrite: {
                         if (File.Exists(hostFileName)) {
@@ -1133,6 +1489,7 @@ public class DosFileManager {
 
     private void SetOpenFile(ushort fileHandle, VirtualFileBase? openFile) {
         OpenFiles[fileHandle] = openFile;
+        _characterDevicePositions[fileHandle] = 0;
         _jobFileTableReferenceCounts[fileHandle] = openFile is null ? (byte)0 : (byte)1;
     }
 
@@ -1331,6 +1688,10 @@ public class DosFileManager {
     /// <param name="dosDirectory">The directory name to create</param>
     /// <returns>A <see cref="DosFileOperationResult"/> with details about the result of the operation.</returns>
     public DosFileOperationResult CreateDirectory(string dosDirectory) {
+        if (dosDirectory.Length == 0) {
+            return PathNotFoundError(dosDirectory);
+        }
+
         if (IsReadOnlyDosPath(dosDirectory)) {
             return DosFileOperationResult.LogError(DosErrorCode.AccessDenied);
         }
@@ -1351,6 +1712,9 @@ public class DosFileManager {
 
         try {
             Directory.CreateDirectory(prefixedDosDirectory);
+            DateTime dosNow = _emulatedClock.CurrentDateTime.UtcDateTime;
+            Directory.SetCreationTimeUtc(prefixedDosDirectory, dosNow);
+            Directory.SetLastWriteTimeUtc(prefixedDosDirectory, dosNow);
             if (_loggerService.IsEnabled(LogLevel.Information)) {
                 _loggerService.LogInformation("Created dir: {CreatedDirPath}", prefixedDosDirectory);
             }
@@ -1558,40 +1922,45 @@ public class DosFileManager {
     /// <summary>
     /// Executes an INT 21h AH=44h IOCTL subfunction. Handle subfunctions take a system file table index in BX.
     /// </summary>
-    /// <param name="state">The CPU state holding the IOCTL registers.</param>
-    /// <returns>A <see cref="DosFileOperationResult"/> with details about the result of the operation.</returns>
-    public DosFileOperationResult IoControl(State state) {
+    /// <param name="operation">The IOCTL subfunction (register AL).</param>
+    /// <param name="cx">The IOCTL CX input (count / command for the control and block requests).</param>
+    /// <param name="dx">The IOCTL DX input; the returned <c>dx</c> carries the DX output.</param>
+    /// <param name="bx">The IOCTL BX input (system file table index or drive).</param>
+    /// <param name="ds">The IOCTL DS input (buffer segment).</param>
+    /// <returns>The operation result, the optional <c>AL</c> output and the <c>DX</c> output.</returns>
+    public (DosFileOperationResult result, byte? al, ushort dx) IoControl(
+        byte operation, ushort cx, ushort dx, ushort bx, ushort ds) {
         byte handle = 0;
         byte drive = 0;
-        string operationName = $"IOCTL function 0x{state.AL:X2}";
+        string operationName = $"IOCTL function 0x{operation:X2}";
 
-        IoctlSubfunction subfunction = (IoctlSubfunction)state.AL;
+        IoctlSubfunction subfunction = (IoctlSubfunction)operation;
 
-        if (IsIoctlHandleSubfunction(state.AL)) {
-            handle = (byte)state.BX;
+        if (IsIoctlHandleSubfunction(operation)) {
+            handle = (byte)bx;
             if (handle >= OpenFiles.Length || OpenFiles[handle] == null) {
                 if (_loggerService.IsEnabled(LogLevel.Warning)) {
                     _loggerService.LogWarning("IOCTL: Invalid handle {Handle} for {Operation}", handle, operationName);
                 }
-                return DosFileOperationResult.LogError(DosErrorCode.InvalidHandle);
+                return (DosFileOperationResult.LogError(DosErrorCode.InvalidHandle), null, dx);
             }
         } else if (subfunction <= IoctlSubfunction.QueryIoctlDevice) {
             if (subfunction != IoctlSubfunction.SetSharingRetryCount) {
-                drive = (byte)(state.BX == 0 ? _dosDriveManager.CurrentDriveIndex : (state.BX - 1));
+                drive = (byte)(bx == 0 ? _dosDriveManager.CurrentDriveIndex : (bx - 1));
                 if (drive >= DosDriveManager.MaxDriveCount ||
                     (drive >= 2 && !_dosDriveManager.TryGetDriveAtIndex(drive, out _))) {
                     if (_loggerService.IsEnabled(LogLevel.Warning)) {
                         _loggerService.LogWarning("IOCTL: Invalid drive {Drive} for {Operation}",
                             drive, operationName);
                     }
-                    return DosFileOperationResult.LogError(DosErrorCode.InvalidDrive);
+                    return (DosFileOperationResult.LogError(DosErrorCode.InvalidDrive), null, dx);
                 }
             }
         } else {
             if (_loggerService.IsEnabled(LogLevel.Warning)) {
-                _loggerService.LogWarning("IOCTL: Function number 0x{Function:X2} is invalid or unsupported", state.AL);
+                _loggerService.LogWarning("IOCTL: Function number 0x{Function:X2} is invalid or unsupported", operation);
             }
-            return DosFileOperationResult.LogError(DosErrorCode.FunctionNumberInvalid);
+            return (DosFileOperationResult.LogError(DosErrorCode.FunctionNumberInvalid), null, dx);
         }
 
         DosDriveBase? mountedDrive;
@@ -1599,7 +1968,7 @@ public class DosFileManager {
             case IoctlSubfunction.GetDeviceInformation:
                 VirtualFileBase? fileOrDevice = OpenFiles[handle];
                 if (fileOrDevice is IVirtualDevice virtualDevice) {
-                    state.DX = (ushort)(virtualDevice.Information & ~ExtDeviceBit);
+                    dx = (ushort)(virtualDevice.Information & ~ExtDeviceBit);
                 } else if (fileOrDevice is DosFile dosFile) {
                     if (dosFile.Drive == 0xff) {
                         _loggerService.LogWarning("IOCTL: No drive set for file handle {FileHandle}, defaulting to C:",
@@ -1611,28 +1980,26 @@ public class DosFileManager {
                         dosFile.DeviceInformation = ComputeDefaultDeviceInformation(dosFile);
                     }
 
-                    state.DX = dosFile.DeviceInformation;
-                    return DosFileOperationResult.Value16(dosFile.DeviceInformation);
+                    dx = dosFile.DeviceInformation;
+                    return (DosFileOperationResult.Value16(dosFile.DeviceInformation), null, dx);
                 }
-                return DosFileOperationResult.Value16(state.DX);
+                return (DosFileOperationResult.Value16(dx), null, dx);
 
             case IoctlSubfunction.SetDeviceInformation:
-                if (state.DH != 0) {
+                if ((dx >> 8) != 0) {
                     if (_loggerService.IsEnabled(LogLevel.Warning)) {
-                        _loggerService.LogWarning("IOCTL: Invalid data for Set Device Information - DH={DH:X2}", state.DH);
+                        _loggerService.LogWarning("IOCTL: Invalid data for Set Device Information - DH={DH:X2}", dx >> 8);
                     }
-                    return DosFileOperationResult.LogError(DosErrorCode.DataInvalid);
+                    return (DosFileOperationResult.LogError(DosErrorCode.DataInvalid), null, dx);
                 } else {
                     if (OpenFiles[handle] is IVirtualDevice device && (device.Information & 0x8000) > 0) {
-                        state.AL = device.GetStatus(true);
-                    } else {
-                        if (_loggerService.IsEnabled(LogLevel.Warning)) {
-                            _loggerService.LogWarning("IOCTL: Device for handle {Handle} doesn't support Set Device Information", handle);
-                        }
-                        return DosFileOperationResult.LogError(DosErrorCode.FunctionNumberInvalid);
+                        return (DosFileOperationResult.NoValue(), device.GetStatus(true), dx);
                     }
+                    if (_loggerService.IsEnabled(LogLevel.Warning)) {
+                        _loggerService.LogWarning("IOCTL: Device for handle {Handle} doesn't support Set Device Information", handle);
+                    }
+                    return (DosFileOperationResult.LogError(DosErrorCode.FunctionNumberInvalid), null, dx);
                 }
-                return DosFileOperationResult.NoValue();
 
             case IoctlSubfunction.ReadControlChannel:
                 if (OpenFiles[handle] is IVirtualDevice readDevice &&
@@ -1641,18 +2008,17 @@ public class DosFileManager {
                         if (_loggerService.IsEnabled(LogLevel.Warning)) {
                             _loggerService.LogWarning("IOCTL: Printer device {Device} doesn't support reading", printer.Name);
                         }
-                        return DosFileOperationResult.LogError(DosErrorCode.AccessDenied);
+                        return (DosFileOperationResult.LogError(DosErrorCode.AccessDenied), null, dx);
                     }
-                    uint buffer = MemoryUtils.ToPhysicalAddress(state.DS, state.DX);
-                    if (readDevice.TryReadFromControlChannel(buffer, state.CX, out ushort? returnCode)) {
-                        state.AX = returnCode.Value;
-                        return DosFileOperationResult.NoValue();
+                    uint buffer = MemoryUtils.ToPhysicalAddress(ds, dx);
+                    if (readDevice.TryReadFromControlChannel(buffer, cx, out ushort? returnCode)) {
+                        return (DosFileOperationResult.Value16(returnCode.Value), null, dx);
                     }
                 }
                 if (_loggerService.IsEnabled(LogLevel.Warning)) {
                     _loggerService.LogWarning("IOCTL: Device for handle {Handle} doesn't support reading from control channel", handle);
                 }
-                return DosFileOperationResult.LogError(DosErrorCode.FunctionNumberInvalid);
+                return (DosFileOperationResult.LogError(DosErrorCode.FunctionNumberInvalid), null, dx);
 
             case IoctlSubfunction.WriteControlChannel:
                 if (OpenFiles[handle] is IVirtualDevice writtenDevice &&
@@ -1662,26 +2028,26 @@ public class DosFileManager {
                         if (_loggerService.IsEnabled(LogLevel.Warning)) {
                             _loggerService.LogWarning("IOCTL: Printer device {Device} doesn't support writing", printer.Name);
                         }
-                        return DosFileOperationResult.LogError(DosErrorCode.AccessDenied);
+                        return (DosFileOperationResult.LogError(DosErrorCode.AccessDenied), null, dx);
                     }
-                    uint buffer = MemoryUtils.ToPhysicalAddress(state.DS, state.DX);
-                    if (writtenDevice.TryWriteToControlChannel(buffer, state.CX, out ushort? returnCode)) {
-                        state.AX = returnCode.Value;
-                        return DosFileOperationResult.NoValue();
+                    uint buffer = MemoryUtils.ToPhysicalAddress(ds, dx);
+                    if (writtenDevice.TryWriteToControlChannel(buffer, cx, out ushort? returnCode)) {
+                        return (DosFileOperationResult.Value16(returnCode.Value), null, dx);
                     }
                 }
                 if (_loggerService.IsEnabled(LogLevel.Warning)) {
                     _loggerService.LogWarning("IOCTL: Device for handle {Handle} doesn't support writing to control channel", handle);
                 }
-                return DosFileOperationResult.LogError(DosErrorCode.FunctionNumberInvalid);
+                return (DosFileOperationResult.LogError(DosErrorCode.FunctionNumberInvalid), null, dx);
 
             case IoctlSubfunction.GetInputStatus:
+                byte? inputStatus = null;
                 if (OpenFiles[handle] is IVirtualDevice inputDevice) {
                     if ((inputDevice.Information & 0x8000) > 0) {
                         if (((inputDevice.Information & 0x40) > 0)) {
-                            state.AL = 0;
+                            inputStatus = 0;
                         } else {
-                            state.AL = 0xFF;
+                            inputStatus = 0xFF;
                         }
                     }
                 } else if (OpenFiles[handle] is VirtualFileBase file) {
@@ -1689,92 +2055,85 @@ public class DosFileManager {
                     file.Seek(0, SeekOrigin.End);
                     long endLocation = file.Position;
                     if (oldLocation < endLocation) { //Still data available
-                        state.AL = 0xff;
+                        inputStatus = 0xff;
                     } else {
-                        state.AL = 0x0; //EOF or beyond
+                        inputStatus = 0x0; //EOF or beyond
                     }
                     file.Seek(oldLocation, SeekOrigin.Begin); //restore filelocation
                     if (_loggerService.IsEnabled(LogLevel.Trace)) {
                         _loggerService.LogTrace("IOCTL: Get input status on regular file with handle {Handle}, available={Available}",
-                            handle, state.AL != 0);
+                            handle, inputStatus != 0);
                     }
                 }
-                return DosFileOperationResult.NoValue();
+                return (DosFileOperationResult.NoValue(), inputStatus, dx);
 
             case IoctlSubfunction.GetOutputStatus:
                 if (OpenFiles[handle] is IVirtualDevice outputDevice &&
                     (outputDevice.Information & ExtDeviceBit) > 0) {
-                    state.AL = outputDevice.GetStatus(false);
-                    return DosFileOperationResult.NoValue();
+                    return (DosFileOperationResult.NoValue(), outputDevice.GetStatus(false), dx);
                 }
                 if (_loggerService.IsEnabled(LogLevel.Trace)) {
                     _loggerService.LogTrace("IOCTL: Get output status for handle {Handle}, reporting ready (0xFF)", handle);
                 }
-                state.AL = 0xFF;
-                return DosFileOperationResult.NoValue();
+                return (DosFileOperationResult.NoValue(), 0xFF, dx);
 
             case IoctlSubfunction.IsDeviceRemovable:
                 //* cdrom drives and drive A and B are removable */
                 if (drive < 2) {
-                    state.AX = 0;
-                } else {
-                    if (!_dosDriveManager.TryGetDriveAtIndex(drive, out mountedDrive)) {
-                        if (_loggerService.IsEnabled(LogLevel.Warning)) {
-                            _loggerService.LogWarning("IOCTL: Unable to determine if drive {Drive} is removable", drive);
-                        }
-                        return DosFileOperationResult.LogError(DosErrorCode.FunctionNumberInvalid);
-                    }
-
-                    if (!mountedDrive.IsRemovable) {
-                        state.AX = 1;
-                    } else {
-                        if (_loggerService.IsEnabled(LogLevel.Warning)) {
-                            _loggerService.LogWarning("IOCTL: Removable drive {Drive} does not support IsDeviceRemovable", drive);
-                        }
-                        return DosFileOperationResult.LogError(DosErrorCode.FunctionNumberInvalid);
-                    }
+                    return (DosFileOperationResult.Value16(0), null, dx);
                 }
-                return DosFileOperationResult.NoValue();
+                if (!_dosDriveManager.TryGetDriveAtIndex(drive, out mountedDrive)) {
+                    if (_loggerService.IsEnabled(LogLevel.Warning)) {
+                        _loggerService.LogWarning("IOCTL: Unable to determine if drive {Drive} is removable", drive);
+                    }
+                    return (DosFileOperationResult.LogError(DosErrorCode.FunctionNumberInvalid), null, dx);
+                }
+                if (!mountedDrive.IsRemovable) {
+                    return (DosFileOperationResult.Value16(1), null, dx);
+                }
+                if (_loggerService.IsEnabled(LogLevel.Warning)) {
+                    _loggerService.LogWarning("IOCTL: Removable drive {Drive} does not support IsDeviceRemovable", drive);
+                }
+                return (DosFileOperationResult.LogError(DosErrorCode.FunctionNumberInvalid), null, dx);
 
             case IoctlSubfunction.IsDeviceRemote:
                 if ((drive >= 2) && _dosDriveManager.TryGetDriveAtIndex(drive, out mountedDrive) && mountedDrive.IsRemote) {
-                    state.DX = 0x1000;  // device is remote
-                                        // undocumented bits always clear
+                    dx = 0x1000;  // device is remote
+                                  // undocumented bits always clear
                 } else {
-                    state.DX = 0x0802;  // Open/Close supported; 32bit access supported (any use? fixes Fable installer)
-                                        // undocumented bits from device attribute word
-                                        // TODO Set bit 9 on drives that don't support direct I/O
+                    dx = 0x0802;  // Open/Close supported; 32bit access supported (any use? fixes Fable installer)
+                                  // undocumented bits from device attribute word
+                                  // TODO Set bit 9 on drives that don't support direct I/O
                 }
-                state.AX = 0x0300;
-                return DosFileOperationResult.NoValue();
+                return (DosFileOperationResult.Value16(0x0300), null, dx);
 
             case IoctlSubfunction.SetSharingRetryCount:
-                if (state.DX == 0) {
+                if (dx == 0) {
                     if (_loggerService.IsEnabled(LogLevel.Warning)) {
                         _loggerService.LogWarning("IOCTL: Invalid retry count 0 for Set sharing retry count");
                     }
-                    return DosFileOperationResult.LogError(DosErrorCode.FunctionNumberInvalid);
+                    return (DosFileOperationResult.LogError(DosErrorCode.FunctionNumberInvalid), null, dx);
                 }
-                return DosFileOperationResult.NoValue();
+                return (DosFileOperationResult.NoValue(), null, dx);
 
             case IoctlSubfunction.GenericBlockDeviceRequest:
                 if (!_dosDriveManager.TryGetDriveAtIndex(drive, out mountedDrive)) {
                     if (_loggerService.IsEnabled(LogLevel.Warning)) {
                         _loggerService.LogWarning("IOCTL: Access denied for drive {Drive} - drive not available", drive);
                     }
-                    return DosFileOperationResult.LogError(DosErrorCode.AccessDenied);
+                    return (DosFileOperationResult.LogError(DosErrorCode.AccessDenied), null, dx);
                 }
-                if (state.CH != 0x08 || mountedDrive.IsRemovable) {
+                if ((cx >> 8) != 0x08 || mountedDrive.IsRemovable) {
                     if (_loggerService.IsEnabled(LogLevel.Warning)) {
                         _loggerService.LogWarning("IOCTL: Invalid or unsupported command 0x{Command:X2} for drive {Drive}",
-                            state.CH, drive);
+                            cx >> 8, drive);
                     }
-                    return DosFileOperationResult.LogError(DosErrorCode.FunctionNumberInvalid);
+                    return (DosFileOperationResult.LogError(DosErrorCode.FunctionNumberInvalid), null, dx);
                 }
 
-                SegmentedAddress parameterBlock = new(state.DS, state.DX);
+                SegmentedAddress parameterBlock = new(ds, dx);
 
-                switch ((IoctlGenericBlockCommand)state.CL) {
+                switch ((IoctlGenericBlockCommand)(byte)cx) {
                     case IoctlGenericBlockCommand.GetDeviceParameters:
                         DosDeviceParameterBlock dosDeviceParameterBlock = new(_memory, parameterBlock.Linear);
                         dosDeviceParameterBlock.DeviceType = (byte)(drive >= 2 ? 0x05 : 0x07);
@@ -1803,68 +2162,35 @@ public class DosFileManager {
                         if (_loggerService.IsEnabled(LogLevel.Error)) {
                             _loggerService.LogError(
                               "IOCTL: Unhandled Generic Block Device request CL=0x{Command:X2} for drive {Drive}",
-                              state.CL, drive);
+                              (byte)cx, drive);
                         }
-                        return DosFileOperationResult.LogError(DosErrorCode.FunctionNumberInvalid);
+                        return (DosFileOperationResult.LogError(DosErrorCode.FunctionNumberInvalid), null, dx);
                 }
-                state.AX = 0;
-                return DosFileOperationResult.NoValue();
+                return (DosFileOperationResult.Value16(0), null, dx);
 
             case IoctlSubfunction.GetLogicalDriveMap:
-                state.AH = 0x07;
+                byte mappedDrive;
                 if (drive < 2) {
                     if (_dosDriveManager.HasDriveAtIndex(drive)) {
-                        state.AL = (byte)(drive + 1);
+                        mappedDrive = (byte)(drive + 1);
                     } else {
-                        state.AL = 1;
+                        mappedDrive = 1;
                     }
                 } else if (_dosDriveManager.TryGetDriveAtIndex(drive, out mountedDrive) && mountedDrive.IsRemovable) {
                     if (_loggerService.IsEnabled(LogLevel.Warning)) {
                         _loggerService.LogWarning("IOCTL: Get Logical Drive Map not supported for removable drive {Drive}", drive);
                     }
-                    return DosFileOperationResult.LogError(DosErrorCode.FunctionNumberInvalid);
+                    return (DosFileOperationResult.LogError(DosErrorCode.FunctionNumberInvalid), null, dx);
                 } else { /* Only 1 logical drive assigned */
-                    state.AL = 0;
+                    mappedDrive = 0;
                 }
-                return DosFileOperationResult.NoValue();
+                return (DosFileOperationResult.Value16((ushort)(0x0700 | mappedDrive)), null, dx);
 
             default:
                 if (_loggerService.IsEnabled(LogLevel.Error)) {
-                    _loggerService.LogError("IOCTL: Invalid function number 0x{FunctionCode:X2}", state.AL);
+                    _loggerService.LogError("IOCTL: Invalid function number 0x{FunctionCode:X2}", operation);
                 }
-                return DosFileOperationResult.LogError(DosErrorCode.FunctionNumberInvalid);
+                return (DosFileOperationResult.LogError(DosErrorCode.FunctionNumberInvalid), null, dx);
         }
-    }
-
-    /// <summary>
-    /// Gets the proper DOS path for the emulated program.
-    /// </summary>
-    /// <param name="programPath">The absolute host path to the executable file.</param>
-    /// <returns>A properly formatted DOS absolute path for the PSP env block.</returns>
-    internal string GetDosProgramPath(string programPath) {
-        // Extract just the filename without path if it's a full path
-        string fileName = Path.GetFileName(programPath);
-
-        // Create a DOS path using the current drive and directory
-        string currentDrive = _dosDriveManager.CurrentDrive.DosVolume;
-        string currentDir = _dosDriveManager.CurrentDrive.CurrentDosDirectory;
-
-        // Ensure current directory has trailing backslash
-        if (!string.IsNullOrEmpty(currentDir) && !currentDir.EndsWith('\\')) {
-            currentDir += '\\';
-        }
-
-        // Build the full DOS path
-        string dosPath = $"{currentDrive}\\{currentDir}{fileName}";
-
-        // Replace slashes and standardize
-        dosPath = dosPath.Replace('/', '\\').ToUpperInvariant();
-
-        // Clean up any double backslashes
-        while (dosPath.Contains("\\\\")) {
-            dosPath = dosPath.Replace("\\\\", "\\");
-        }
-
-        return dosPath;
     }
 }

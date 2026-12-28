@@ -12,6 +12,7 @@ using Spice86.Core.Emulator.CPU.CfgCpu.Feeder;
 using Spice86.Core.Emulator.CPU.CfgCpu.InstructionExecutor.Expressions;
 using Spice86.Core.Emulator.CPU.CfgCpu.ParsedInstruction;
 using Spice86.Core.Emulator.Memory;
+using Spice86.Core.Emulator.ReverseEngineer;
 using Spice86.Core.Emulator.ReverseEngineer.Graph;
 using Spice86.Core.Emulator.StateSerialization;
 using Spice86.Core.Emulator.StateSerialization.CfgReload;
@@ -48,21 +49,27 @@ public class CfgGraphReloadTest {
         ["selfmodifycall"],
         ["selfmodifyterminator"],
         ["lockprefix"],
+        ["return_jump_shared_return"],
     ];
 
     /// <summary>
-    /// Every bin that has a deterministic, golden-validated CFG graph (i.e. a fixture under
-    /// res/DumpedCfgBlocks). Running the round-trip over all of them ensures reload does not break on
+    /// Every bin that has a deterministic CFG graph. Running the round-trip over all of them ensures
+    /// reload does not break on
     /// weird-but-tested cases (faults, interrupts, selectors, prefixes, partitioning, 386 features).
     /// <c>intchain.com</c> is excluded: it is a DOS COM file with no deterministic graph fixture.
     /// </summary>
     public static IEnumerable<object[]> AllReloadBins => new[] {
-        "add", "bcdcnv", "bitwise", "cmpneg", "control", "datatrnf", "div", "div2", "divfaultloop",
-        "externalint", "interrupt", "ioports", "jmpmov", "jump1", "jump2", "linearsamesegmenteddifferent",
-        "lockprefix", "mul", "partition_cross_function_loop", "partition_indirect_call_jump",
-        "partition_jump_into_function_middle", "partition_mixed_activation_cycle",
+        "add", "alu_dead_flags", "bcdcnv", "bitwise", "cc_call_shapes", "cc_recursive_summary", "cc_register_leaf", "cc_stack_frames", "cmpneg", "control", "datatrnf",
+        "dataflow_constant_folding", "dataflow_double_precision", "dataflow_expression_propagation",
+        "dataflow_flag_definitions", "dataflow_idioms", "dataflow_interrupt_boundaries",
+        "data_globals", "data_jump_tables", "data_segment_values", "data_segments", "data_tables",
+        "dataflow_alias_traps", "dataflow_legality_traps", "dataflow_partial_registers", "dataflow_rewrite_traps", "dataflow_stack_save_restore", "div", "div2", "divfaultloop",
+        "externalint", "flagconditions", "if_conversion", "instruction_coverage_386", "interrupt", "interrupt_contract_unseen_handler", "interrupt_contract_unseen_1c_handler", "ioports", "jmpmov", "jump1", "jump2", "linearsamesegmenteddifferent",
+        "lockprefix", "mul", "partition_back_edge_fallthrough", "partition_cross_function_loop", "partition_far_dispatch", "partition_far_call_chain", "partition_far_jump_segment_change", "partition_indirect_call_jump", "partition_jump_table",
+        "partition_jump_table_mixed", "partition_jump_into_function_middle", "partition_jump_to_next", "partition_mixed_activation_cycle",
         "partition_multi_entry_dominated_shared", "partition_multi_entry_irreducible_shared",
-        "partition_shared_tail", "rep", "returnedterminator", "romwrite", "rotate", "segpr", "selfmodifycall",
+        "partition_shared_tail", "partition_sign_conditions", "partition_signed_min_compare", "partition_two_fault_handlers",
+        "partition_untaken_cpuid", "partition_untested_far_indirect", "partition_untested_indirect", "rep", "returnedterminator", "romwrite", "rotate", "save_restore_pairs", "segpr", "selfmodifycall",
         "selfmodifyinstructions", "selfmodifyrep", "selfmodifyje", "selfmodifyterminator", "selfmodifyvalue", "shifts",
         "sticli", "strings", "sub", "test386",
     }.Select(name => new object[] { name });
@@ -75,18 +82,19 @@ public class CfgGraphReloadTest {
     /// </summary>
     public static IEnumerable<object[]> EndToEndBins => new[] {
         "divfaultloop", "selfmodifyvalue", "selfmodifycall", "selfmodifyterminator", "selfmodifyje",
-        "lockprefix", "partition_indirect_call_jump", "test386",
+        "partition_indirect_call_jump", "partition_jump_table", "test386",
     }.Select(name => new object[] { name });
 
     /// <summary>
-    /// Per-bin run configuration. Mirrors the knobs the corresponding MachineTest cases use so each bin
+    /// Per-bin run configuration. Mirrors the knobs the corresponding catalogue scenarios use so each bin
     /// reaches the same deterministic end state; bins not listed run with the defaults.
     /// </summary>
-    private static (long MaxCycles, bool EnablePit, bool EnableA20Gate) GetBinConfig(string binName) => binName switch {
-        "externalint" => (0xFFFFFFF, true, false),
-        "linearsamesegmenteddifferent" => (100000L, false, true),
-        "test386" => (long.MaxValue, false, false),
-        _ => (100000L, false, false),
+    private static (long MaxCycles, bool EnableA20Gate) GetBinConfig(string binName) => binName switch {
+        "externalint" => (0xFFFFFFF, false),
+        "data_segment_values" => (300000L, false),
+        "linearsamesegmenteddifferent" => (100000L, true),
+        "test386" => (long.MaxValue, false),
+        _ => (100000L, false),
     };
 
     [Theory]
@@ -102,7 +110,7 @@ public class CfgGraphReloadTest {
         using (Spice86Creator creator = CreateCreator(binName))
         using (Spice86DependencyInjection di = creator.Create()) {
             using CfgNodeExecutionCompiler compiler = NewCompiler(loggerService);
-            CfgGraphReloader reloader = new(di.Machine.CfgCpu, di.Machine.CpuState, compiler, di.CfgIdAllocator);
+            CfgGraphReloader reloader = new(di.Machine.CfgCpu, di.Machine.CpuState, compiler, di.CfgIdAllocator, new RecordedRunFacts());
             reloader.Reload(dump);
             reloadedJson = CfgBlocksTestJson.Serialize(di.Machine.CfgCpu.ExecutionContextManager);
         }
@@ -117,23 +125,43 @@ public class CfgGraphReloadTest {
     [Theory]
     [MemberData(nameof(RoundTripBins))]
     public void ReloadedGraphReExportsToSameDump(string binName) {
-        // Direct dump-level round-trip: reload the captured dump into a fresh machine, re-export, and
-        // assert the re-exported dump equals the original. Unlike ReloadedGraphMatchesOriginal (which
-        // compares the lossy block-graph projection), this asserts exactly what the reconstructor must
-        // restore: typed instruction edges, per-node MaxSucc, selector dispatch edges and ids.
-        CfgReloadDump original = CaptureDump(binName);
+        // Dump-level round-trip through the real DI path: the first run writes the reload artifact;
+        // a second emulator created with ReloadCfgGraph=true reloads the graph and the
+        // changed-memory snapshot exactly like production. Re-exporting must yield the original
+        // dump: typed instruction edges, per-node MaxSucc, selector dispatch edges, ids, watched
+        // areas and changed ranges. Unlike ReloadedGraphMatchesOriginal (which compares the lossy
+        // block-graph projection), this asserts exactly what the reconstructor must restore.
+        using TempFile recordedDataDirectory = new(nameof(ReloadedGraphReExportsToSameDump));
 
-        ILogger loggerService = Substitute.For<ILogger>();
-        using Spice86Creator creator = CreateCreator(binName);
-        using Spice86DependencyInjection di = creator.Create();
-        using CfgNodeExecutionCompiler compiler = NewCompiler(loggerService);
-        CfgGraphReloader reloader = new(di.Machine.CfgCpu, di.Machine.CpuState, compiler, di.CfgIdAllocator);
-        reloader.Reload(original);
+        CfgReloadDump original;
+        using (Spice86Creator creator = CreateCreator(binName, recordedDataDirectory.Path, reloadCfgGraph: false))
+        using (Spice86DependencyInjection di = creator.Create()) {
+            di.ProgramExecutor.Run();
+            original = new CfgReloadExporter().Export(di.Machine.CfgCpu.ExecutionContextManager, null,
+                di.GeneratorInputsCollector.Capture(di.Machine.CfgCpu.ExecutionContextManager).ChangedMemory, new RecordedRunFacts());
+        }
 
-        CfgReloadDump reExported = new CfgReloadExporter().Export(di.Machine.CfgCpu.ExecutionContextManager, null);
-        // Records compare structurally, but the array members are reference-typed, so compare the
-        // canonical (sorted) JSON the exporter already produces deterministically.
-        Assert.Equal(SerializeDump(original), SerializeDump(reExported));
+        using (Spice86Creator creator = CreateCreator(binName, recordedDataDirectory.Path, reloadCfgGraph: true))
+        using (Spice86DependencyInjection di = creator.Create()) {
+            CfgReloadDump reExported = new CfgReloadExporter().Export(di.Machine.CfgCpu.ExecutionContextManager,
+                null, di.GeneratorInputsCollector.Capture(di.Machine.CfgCpu.ExecutionContextManager).ChangedMemory, new RecordedRunFacts());
+            // Records compare structurally, but the array members are reference-typed, so compare
+            // the canonical (sorted) JSON the exporter already produces deterministically.
+            Assert.Equal(SerializeDump(original), SerializeDump(reExported));
+        }
+    }
+
+    /// <summary>
+    /// <see cref="ReloadedGraphReExportsToSameDump"/> compares two exports, so it cannot see a field that
+    /// neither of them writes.
+    /// </summary>
+    [Fact]
+    public void DumpListsTheJumpTargetOfAReturn() {
+        CfgReloadDump dump = CaptureDump("return_jump_shared_return");
+
+        CfgReloadNodeInfo sharedReturn = Assert.Single(dump.Nodes, node => node.ReturnJumpTargets is not null);
+        Assert.Equal("F000:0036", sharedReturn.Addr);
+        Assert.Equal(["F000:0024"], sharedReturn.ReturnJumpTargets ?? []);
     }
 
     [Theory]
@@ -151,7 +179,7 @@ public class CfgGraphReloadTest {
         using Spice86Creator creator = CreateCreator(binName);
         using Spice86DependencyInjection di = creator.Create();
         using CfgNodeExecutionCompiler compiler = NewCompiler(loggerService);
-        CfgGraphReloader reloader = new(di.Machine.CfgCpu, di.Machine.CpuState, compiler, di.CfgIdAllocator);
+        CfgGraphReloader reloader = new(di.Machine.CfgCpu, di.Machine.CpuState, compiler, di.CfgIdAllocator, new RecordedRunFacts());
         reloader.Reload(original);
 
         CfgNodeIndex index = di.Machine.CfgCpu.CfgNodeFeeder.NodeIndex;
@@ -181,7 +209,7 @@ public class CfgGraphReloadTest {
         using Spice86Creator creator = CreateCreator(binName);
         using Spice86DependencyInjection di = creator.Create();
         using CfgNodeExecutionCompiler compiler = NewCompiler(loggerService);
-        CfgGraphReloader reloader = new(di.Machine.CfgCpu, di.Machine.CpuState, compiler, di.CfgIdAllocator);
+        CfgGraphReloader reloader = new(di.Machine.CfgCpu, di.Machine.CpuState, compiler, di.CfgIdAllocator, new RecordedRunFacts());
         reloader.Reload(scaledDump);
 
         // Every reconstructed node/block id must be exactly the x1000 set.
@@ -212,7 +240,7 @@ public class CfgGraphReloadTest {
         Machine machine = di.Machine;
         RestoreInstructionBytes(machine.Memory, memoryImage, scaledDump);
         using CfgNodeExecutionCompiler compiler = NewCompiler(loggerService);
-        CfgGraphReloader reloader = new(machine.CfgCpu, machine.CpuState, compiler, di.CfgIdAllocator);
+        CfgGraphReloader reloader = new(machine.CfgCpu, machine.CpuState, compiler, di.CfgIdAllocator, new RecordedRunFacts());
         reloader.Reload(scaledDump);
 
         // Pick a scratch address with no reloaded node, plant a NOP there, and have the live feeder
@@ -267,7 +295,7 @@ public class CfgGraphReloadTest {
         // Put the dump-time bytes in place so the entry node matches memory and is reused on resume.
         RestoreInstructionBytes(machine.Memory, memoryImage, scaledDump);
         using CfgNodeExecutionCompiler compiler = NewCompiler(loggerService);
-        CfgGraphReloader reloader = new(machine.CfgCpu, machine.CpuState, compiler, di.CfgIdAllocator);
+        CfgGraphReloader reloader = new(machine.CfgCpu, machine.CpuState, compiler, di.CfgIdAllocator, new RecordedRunFacts());
         reloader.Reload(scaledDump);
 
         InstructionsFeeder feeder = machine.CfgCpu.CfgNodeFeeder.InstructionsFeeder;
@@ -301,7 +329,7 @@ public class CfgGraphReloadTest {
         Machine machine = di.Machine;
         RestoreInstructionBytes(machine.Memory, memoryImage, dump);
         using CfgNodeExecutionCompiler compiler = NewCompiler(loggerService);
-        CfgGraphReloader reloader = new(machine.CfgCpu, machine.CpuState, compiler, di.CfgIdAllocator);
+        CfgGraphReloader reloader = new(machine.CfgCpu, machine.CpuState, compiler, di.CfgIdAllocator, new RecordedRunFacts());
         reloader.Reload(dump);
 
         InstructionsFeeder feeder = machine.CfgCpu.CfgNodeFeeder.InstructionsFeeder;
@@ -318,6 +346,81 @@ public class CfgGraphReloadTest {
         // Breakpoint fired => node evicted: no longer current and no longer live.
         Assert.Null(feeder.CurrentInstructions.GetAtAddress(entryAddress));
         Assert.False(resumed.IsLive);
+    }
+
+    [Theory]
+    [InlineData(1, 0x0012, false)]
+    [InlineData(2, 0x0000, true)]
+    public void ReloadedSpeculativeSelfModificationReconciles(byte selector, ushort expectedAx, bool expectPoison) {
+        using TempFile recordedDataDirectory = new(nameof(ReloadedSpeculativeSelfModificationReconciles));
+        const string binName = "speculative_reload_immediate";
+        SegmentedAddress target = new(0xF000, 0x0100);
+        using (Spice86Creator creator = CreateCreator(binName, recordedDataDirectory.Path, reloadCfgGraph: false))
+        using (Spice86DependencyInjection di = creator.Create()) {
+            di.Machine.Memory.UInt8[0, 0x0500] = 0;
+            di.ProgramExecutor.Run();
+            CfgInstruction speculativeTarget = Assert.Single(di.Machine.CfgCpu.CfgNodeFeeder.NodeIndex.GetAtAddress(target));
+            Assert.True(speculativeTarget.IsSpeculative, "the untaken arm must be in the dump as a speculative node");
+        }
+        using (Spice86Creator creator = CreateCreator(binName, recordedDataDirectory.Path, reloadCfgGraph: true))
+        using (Spice86DependencyInjection di = creator.Create()) {
+            di.Machine.Memory.UInt8[0, 0x0500] = selector;
+            di.ProgramExecutor.Run();
+            Assert.Equal(expectedAx, di.Machine.Memory.UInt16[0, 0x0400]);
+            Assert.Equal(expectPoison, di.Machine.CfgCpu.CfgNodeFeeder.NodeIndex.PoisonSet.Contains(target));
+        }
+    }
+
+    [Fact]
+    public void HardwareInterruptDeliveriesSurviveDumpAndReload() {
+        // externalint delivers hardware interrupts (the PIT raises IRQ0) during its run, so the
+        // exported dump must carry the (vector, handler) pairs; after reload the live set holds
+        // them again, and a subsequent export serializes the same list.
+        const string binName = "externalint";
+        using TempFile recordedDataDirectory = new(nameof(HardwareInterruptDeliveriesSurviveDumpAndReload));
+
+        CfgReloadDump original;
+        using (Spice86Creator creator = CreateCreator(binName, recordedDataDirectory.Path, reloadCfgGraph: false))
+        using (Spice86DependencyInjection di = creator.Create()) {
+            di.ProgramExecutor.Run();
+            original = new CfgReloadExporter().Export(di.Machine.CfgCpu.ExecutionContextManager, null,
+                di.GeneratorInputsCollector.Capture(di.Machine.CfgCpu.ExecutionContextManager).ChangedMemory, new RecordedRunFacts());
+        }
+
+        Assert.NotNull(original.HardwareInterruptDeliveries);
+        Assert.NotEmpty(original.HardwareInterruptDeliveries);
+
+        using (Spice86Creator creator = CreateCreator(binName, recordedDataDirectory.Path, reloadCfgGraph: true))
+        using (Spice86DependencyInjection di = creator.Create()) {
+            // The live manager holds the restored pairs before any new interrupt is delivered.
+            ExecutionContextManager manager = di.Machine.CfgCpu.ExecutionContextManager;
+            string[] expected = original.HardwareInterruptDeliveries;
+            string[] restored = manager.HardwareInterruptDeliveries
+                .Select(delivery => $"{delivery.Vector:X2}={delivery.Target}")
+                .OrderBy(s => s, StringComparer.Ordinal)
+                .ToArray();
+            Assert.Equal(expected, restored);
+
+            CfgReloadDump reExported = new CfgReloadExporter().Export(manager, null,
+                di.GeneratorInputsCollector.Capture(manager).ChangedMemory, new RecordedRunFacts());
+            Assert.Equal(expected, reExported.HardwareInterruptDeliveries);
+        }
+    }
+
+    [Fact]
+    public void OldDumpWithoutDeliveriesReloadsEmpty() {
+        // A dump written before the field existed deserializes it as null: reload must restore an
+        // empty delivery set instead of failing.
+        CfgReloadDump dump = CaptureDump("segpr") with { HardwareInterruptDeliveries = null };
+
+        ILogger loggerService = Substitute.For<ILogger>();
+        using Spice86Creator creator = CreateCreator("segpr");
+        using Spice86DependencyInjection di = creator.Create();
+        using CfgNodeExecutionCompiler compiler = NewCompiler(loggerService);
+        CfgGraphReloader reloader = new(di.Machine.CfgCpu, di.Machine.CpuState, compiler, di.CfgIdAllocator, new RecordedRunFacts());
+        reloader.Reload(dump);
+
+        Assert.Empty(di.Machine.CfgCpu.ExecutionContextManager.HardwareInterruptDeliveries);
     }
 
     [Theory]
@@ -356,14 +459,14 @@ public class CfgGraphReloadTest {
     }
 
     private static Spice86Creator CreateCreator(string binName) {
-        (long maxCycles, bool enablePit, bool enableA20Gate) = GetBinConfig(binName);
-        return new Spice86Creator(binName: binName, maxCycles: maxCycles, enablePit: enablePit,
+        (long maxCycles, bool enableA20Gate) = GetBinConfig(binName);
+        return new Spice86Creator(binName: binName, maxCycles: maxCycles,
             enableA20Gate: enableA20Gate, jitMode: JitMode.InterpretedOnly);
     }
 
     private static Spice86Creator CreateCreator(string binName, string recordedDataDirectory, bool reloadCfgGraph) {
-        (long maxCycles, bool enablePit, bool enableA20Gate) = GetBinConfig(binName);
-        return new Spice86Creator(binName: binName, maxCycles: maxCycles, enablePit: enablePit,
+        (long maxCycles, bool enableA20Gate) = GetBinConfig(binName);
+        return new Spice86Creator(binName: binName, maxCycles: maxCycles,
             enableA20Gate: enableA20Gate, jitMode: JitMode.InterpretedOnly,
             recordedDataDirectory: recordedDataDirectory, reloadCfgGraph: reloadCfgGraph);
     }
@@ -382,7 +485,7 @@ public class CfgGraphReloadTest {
         using Spice86DependencyInjection di = creator.Create();
         di.ProgramExecutor.Run();
         Machine machine = di.Machine;
-        CfgReloadDump dump = new CfgReloadExporter().Export(machine.CfgCpu.ExecutionContextManager, null);
+        CfgReloadDump dump = new CfgReloadExporter().Export(machine.CfgCpu.ExecutionContextManager, null, di.GeneratorInputsCollector.Capture(machine.CfgCpu.ExecutionContextManager).ChangedMemory, new RecordedRunFacts());
         return (dump, machine.Memory.ReadRam());
     }
 
@@ -413,7 +516,7 @@ public class CfgGraphReloadTest {
     }
 
     private static CfgNodeExecutionCompiler NewCompiler(ILogger loggerService) {
-        return new CfgNodeExecutionCompiler(new CfgNodeExecutionCompilerMonitor(loggerService), loggerService, JitMode.InterpretedOnly);
+        return new CfgNodeExecutionCompiler(new CfgNodeExecutionCompilerMonitor(loggerService), loggerService, JitMode.InterpretedOnly, TestJitSettings.Rewriter, TestJitSettings.GeneratorIr);
     }
 
     private static string SerializeDump(CfgReloadDump dump) {
@@ -463,7 +566,10 @@ public class CfgGraphReloadTest {
         // Partitions are derived; their block lists are sets, so sort for stable comparison.
         if (root["partitions"] is JsonArray partitions) {
             foreach (JsonNode? partition in partitions) {
-                if (partition is JsonObject partitionObject && partitionObject["blocks"] is JsonArray partitionBlocks) {
+                if (partition is not JsonObject partitionObject) {
+                    continue;
+                }
+                if (partitionObject["blocks"] is JsonArray partitionBlocks) {
                     partitionObject["blocks"] = SortIntArray(partitionBlocks);
                 }
             }

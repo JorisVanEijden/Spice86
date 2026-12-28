@@ -55,22 +55,62 @@ public sealed class FunctionCallStack {
 
     /// <summary>
     /// Finds the first tracked call whose expected return address matches the observed return address.
+    /// A candidate is rejected when the observed stack address is below its frame in memory: its return
+    /// address is still on the stack, so the return cannot be the one of that call.
+    /// Rejected candidates do not stop the scan.
     /// </summary>
     /// <param name="actualReturnAddress">The observed return address.</param>
+    /// <param name="stackAddress">The observed stack address at return time.</param>
     /// <returns>The matching call stack frame.</returns>
-    public FunctionCallStackMatch? FindReturnMatch(SegmentedAddress? actualReturnAddress) {
+    public FunctionCallStackMatch? FindReturnMatch(SegmentedAddress? actualReturnAddress, SegmentedAddress stackAddress) {
         if (actualReturnAddress == null) {
             return null;
         }
 
         for (int index = _calls.Count - 1; index >= 0; index--) {
             FunctionCall functionCall = _calls[index];
-            if (actualReturnAddress.Equals(functionCall.ExpectedReturnAddress)) {
+            if (actualReturnAddress.Equals(functionCall.ExpectedReturnAddress) && !IsBelowFrameOf(stackAddress, functionCall)) {
                 return new FunctionCallStackMatch(index, functionCall, index == Count - 1);
             }
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// Finds the first tracked call whose stack address right after the call matches the observed
+    /// stack address: the return consumes exactly that frame. A candidate is rejected when a newer
+    /// frame on the same stack segment sits at a higher or equal linear address: a live callee
+    /// always pushes below its caller, so such a candidate is a stale frame that code left without
+    /// a return (longjmp-style stack reset). Rejected candidates do not stop the scan.
+    /// </summary>
+    /// <param name="stackAddress">The observed stack address at return time.</param>
+    /// <returns>The matching call stack frame.</returns>
+    public FunctionCallStackMatch? FindStackMatch(SegmentedAddress stackAddress) {
+        for (int index = _calls.Count - 1; index >= 0; index--) {
+            FunctionCall functionCall = _calls[index];
+            if (stackAddress.Equals(functionCall.StackAddressAfterCall) && !HasNewerFrameAbove(index)) {
+                return new FunctionCallStackMatch(index, functionCall, index == Count - 1);
+            }
+        }
+
+        return null;
+    }
+
+    private static bool IsBelowFrameOf(SegmentedAddress stackAddress, FunctionCall call) =>
+        stackAddress.Linear < call.StackAddressAfterCall.Linear;
+
+    private bool HasNewerFrameAbove(int index) {
+        FunctionCall candidate = _calls[index];
+        for (int newer = index + 1; newer < _calls.Count; newer++) {
+            SegmentedAddress newerStackAddress = _calls[newer].StackAddressAfterCall;
+            if (newerStackAddress.Segment == candidate.StackAddressAfterCall.Segment
+                && newerStackAddress.Linear >= candidate.StackAddressAfterCall.Linear) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>

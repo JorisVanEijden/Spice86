@@ -2,14 +2,19 @@ using Microsoft.Extensions.Logging;
 namespace Spice86.Core.Emulator.InterruptHandlers.Input.Mouse;
 
 
+using System.Collections.Immutable;
+
 using Spice86.Core.Emulator.CPU;
+using Spice86.Core.Emulator.CPU.CfgCpu.Feeder;
 using Spice86.Core.Emulator.Devices.Input.Mouse;
 using Spice86.Core.Emulator.Devices.Video;
 using Spice86.Core.Emulator.InterruptHandlers.Common.Callback;
+using Spice86.Core.Emulator.InterruptHandlers.Common.Contracts;
 using Spice86.Core.Emulator.InterruptHandlers.Common.MemoryWriter;
 using Spice86.Core.Emulator.InterruptHandlers.VGA;
 using Spice86.Core.Emulator.InterruptHandlers.VGA.Records;
 using Spice86.Core.Emulator.Memory.Indexable;
+using Spice86.Core.Emulator.ReverseEngineer;
 using Spice86.Shared.Emulator.Memory;
 using Spice86.Shared.Emulator.Mouse;
 using Spice86.Shared.Interfaces;
@@ -18,22 +23,16 @@ using Spice86.Shared.Interfaces;
 ///     Driver for the mouse.
 /// </summary>
 public class MouseDriver : IMouseDriver {
-    private class MouseButtonPressCount {
-        public int PressCount { get; set; }
-        public double LastPressedX { get; set; }
-        public double LastPressedY { get; set; }
-    }
-
-    private readonly Dictionary<MouseButton, MouseButtonPressCount> _buttonsPressCounts = new() {
-        { MouseButton.Left, new MouseButtonPressCount() },
-        { MouseButton.Right, new MouseButtonPressCount() },
-        { MouseButton.Middle, new MouseButtonPressCount() }
+    private readonly Dictionary<MouseButton, MouseButtonCounterState> _buttonsPressCounts = new() {
+        { MouseButton.Left, default },
+        { MouseButton.Right, default },
+        { MouseButton.Middle, default }
     };
 
-    private readonly Dictionary<MouseButton, MouseButtonPressCount> _buttonsReleaseCounts = new() {
-        { MouseButton.Left, new MouseButtonPressCount() },
-        { MouseButton.Right, new MouseButtonPressCount() },
-        { MouseButton.Middle, new MouseButtonPressCount() }
+    private readonly Dictionary<MouseButton, MouseButtonCounterState> _buttonsReleaseCounts = new() {
+        { MouseButton.Left, default },
+        { MouseButton.Right, default },
+        { MouseButton.Middle, default }
     };
 
     private const int VirtualScreenWidth = 640;
@@ -42,14 +41,19 @@ public class MouseDriver : IMouseDriver {
     private readonly IMouseDevice _mouseDevice;
     private readonly State _state;
     private readonly SharedMouseData _sharedMouseData;
+    private readonly RecordedRunFacts _recordedRunFacts;
 
     private readonly IVgaFunctionality _vgaFunctions;
     private readonly InMemoryAddressSwitcher _userHandlerAddressSwitcher;
 
+    // One entry per driver pass in progress, innermost last: whether that pass called the user routine.
+    // The user routine runs with interrupts enabled, so IRQ 12 can re-enter the driver stub while it runs.
+    private readonly Stack<bool> _passCalledUserRoutine = new();
+
     private int _mouseCursorHidden;
     private MouseRegisters? _savedRegisters;
     private MouseUserCallback _userCallback;
-    private VgaMode _vgaMode;
+    private int _screenHeight;
     private bool _userHandlerIsBeingCalled;
 
     /// <summary>
@@ -61,13 +65,19 @@ public class MouseDriver : IMouseDriver {
     /// <param name="mouseDevice">The mouse device / hardware</param>
     /// <param name="vgaFunctions">Access to the current resolution</param>
     /// <param name="loggerService">The service used to log messages, such as runtime warnings.</param>
+    /// <param name="callTargetRegistry">Registry notified with <c>(call site, target)</c> when
+    /// the switchable user-routine call's pointer is written, for CFG speculative linking.</param>
+    /// <param name="recordedRunFacts">Records that a user subroutine with a non-zero address was registered.</param>
     /// <param name="gui">Optional GUI mouse events interface for UI integration.</param>
     public MouseDriver(State state, SharedMouseData sharedMouseData,
         IIndexable memory, IMouseDevice mouseDevice,
         IVgaFunctionality vgaFunctions, ILogger loggerService,
+        ICallTargetRegistry callTargetRegistry,
+        RecordedRunFacts recordedRunFacts,
         IGuiMouseEvents? gui = null) {
         _state = state;
         _sharedMouseData = sharedMouseData;
+        _recordedRunFacts = recordedRunFacts;
         _logger = loggerService;
         _mouseDevice = mouseDevice;
         _gui = gui;
@@ -78,30 +88,25 @@ public class MouseDriver : IMouseDriver {
         _vgaFunctions = vgaFunctions;
 
         _vgaFunctions.VideoModeChanged += OnVideoModeChanged;
-        _userHandlerAddressSwitcher = new InMemoryAddressSwitcher(memory);
+        _userHandlerAddressSwitcher = new InMemoryAddressSwitcher(memory, callTargetRegistry);
         Reset();
     }
 
     private void OnMouseButtonReleased(object? sender, MouseButtonEventArgs e) {
-        MouseButton button = e.Button;
-        if (!_buttonsReleaseCounts.TryGetValue(button, out MouseButtonPressCount? entry)) {
-            return;
-        }
-
-        entry.PressCount++;
-        entry.LastPressedX = _mouseDevice.MouseXRelative;
-        entry.LastPressedY = _mouseDevice.MouseYRelative;
+        CountButtonEvent(_buttonsReleaseCounts, e.Button);
     }
 
     private void OnMouseButtonPressed(object? sender, MouseButtonEventArgs e) {
-        MouseButton button = e.Button;
-        if (!_buttonsPressCounts.TryGetValue(button, out MouseButtonPressCount? entry)) {
+        CountButtonEvent(_buttonsPressCounts, e.Button);
+    }
+
+    private void CountButtonEvent(Dictionary<MouseButton, MouseButtonCounterState> counters, MouseButton button) {
+        if (!counters.TryGetValue(button, out MouseButtonCounterState entry)) {
             return;
         }
 
-        entry.PressCount++;
-        entry.LastPressedX = _mouseDevice.MouseXRelative;
-        entry.LastPressedY = _mouseDevice.MouseYRelative;
+        counters[button] = new MouseButtonCounterState(entry.Count + 1, _mouseDevice.MouseXRelative,
+            _mouseDevice.MouseYRelative);
     }
 
     /// <inheritdoc />
@@ -117,8 +122,11 @@ public class MouseDriver : IMouseDriver {
     public int CurrentMinY { get => _sharedMouseData.CurrentMinY; set => _sharedMouseData.CurrentMinY = value; }
 
     /// <inheritdoc />
+    [InterruptService(Memory = ServiceMemoryEffect.Write)]
     public void BeforeUserHandlerExecution() {
-        if (CanCallUserRoutine()) {
+        bool callUserRoutine = CanCallUserRoutine();
+        _passCalledUserRoutine.Push(callUserRoutine);
+        if (callUserRoutine) {
             PrepareUserRoutineCall();
             EnsureUserRoutineWillBeCalledNextInstruction();
         } else {
@@ -131,7 +139,7 @@ public class MouseDriver : IMouseDriver {
             // No new matching events
             return false;
         }
-        if (_userCallback.Segment == 0 || _userCallback.Offset == 0) {
+        if (_userCallback.Segment == 0 && _userCallback.Offset == 0) {
             // User callback disabled
             return false;
         }
@@ -164,6 +172,12 @@ public class MouseDriver : IMouseDriver {
         _userHandlerAddressSwitcher.SetAddressToDefault();
     }
 
+    /// <summary>
+    /// The switchable user-routine call: its emitted call site and the target the pointer holds
+    /// now, or null before the driver stub is installed.
+    /// </summary>
+    public SwitchableCall? CurrentCall => _userHandlerAddressSwitcher.CurrentCall;
+
     /// <inheritdoc />
     public MouseUserCallback GetRegisteredCallback() {
         return _userCallback;
@@ -172,6 +186,9 @@ public class MouseDriver : IMouseDriver {
     /// <inheritdoc />
     public void RegisterCallback(MouseUserCallback callbackInfo) {
         _userCallback = callbackInfo;
+        if (!(callbackInfo.Segment == 0 && callbackInfo.Offset == 0)) {
+            _recordedRunFacts.RecordMouseUserSubroutine();
+        }
     }
 
     /// <inheritdoc />
@@ -234,54 +251,42 @@ public class MouseDriver : IMouseDriver {
 
     /// <inheritdoc />
     public double GetLastReleasedX(MouseButton button) {
-        return _buttonsReleaseCounts.TryGetValue(button,
-            out MouseButtonPressCount? position) ? position.LastPressedX : 0;
+        return _buttonsReleaseCounts.GetValueOrDefault(button).LastX;
     }
 
     /// <inheritdoc />
     public double GetLastReleasedY(MouseButton button) {
-        return _buttonsReleaseCounts.TryGetValue(button,
-            out MouseButtonPressCount? position)
-            ? position.LastPressedY
-            : 0;
+        return _buttonsReleaseCounts.GetValueOrDefault(button).LastY;
     }
 
     /// <inheritdoc />
     public int GetButtonsReleaseCount(MouseButton button) {
-        if (!_buttonsReleaseCounts.TryGetValue(button, out MouseButtonPressCount? value)) {
-            return 0;
-        }
-
-        int count = value.PressCount;
-        // Reset the count after reading
-        value.PressCount = 0;
-        return count;
+        return ReadAndResetCount(_buttonsReleaseCounts, button);
     }
 
     /// <inheritdoc />
     public int GetButtonPressCount(MouseButton button) {
-        if (!_buttonsPressCounts.TryGetValue(button, out MouseButtonPressCount? value)) {
+        return ReadAndResetCount(_buttonsPressCounts, button);
+    }
+
+    private static int ReadAndResetCount(Dictionary<MouseButton, MouseButtonCounterState> counters,
+        MouseButton button) {
+        if (!counters.TryGetValue(button, out MouseButtonCounterState entry)) {
             return 0;
         }
 
-        int count = value.PressCount;
-        // Reset the count after reading
-        value.PressCount = 0;
-        return count;
+        counters[button] = entry with { Count = 0 };
+        return entry.Count;
     }
 
     /// <inheritdoc />
     public double GetLastPressedX(MouseButton button) {
-        return _buttonsPressCounts.TryGetValue(button,
-            out MouseButtonPressCount? position) ? position.LastPressedX : 0;
+        return _buttonsPressCounts.GetValueOrDefault(button).LastX;
     }
 
     /// <inheritdoc />
     public double GetLastPressedY(MouseButton button) {
-        return _buttonsPressCounts.TryGetValue(button,
-            out MouseButtonPressCount? position)
-            ? position.LastPressedY
-            : 0;
+        return _buttonsPressCounts.GetValueOrDefault(button).LastY;
     }
 
     /// <inheritdoc />
@@ -303,7 +308,13 @@ public class MouseDriver : IMouseDriver {
     }
 
     /// <inheritdoc />
+    [InterruptService]
     public void AfterUserHandlerExecution() {
+        // A pass that did not call the user routine saved nothing. When it is nested inside the pass that
+        // did, the saved registers and the in-progress flag belong to that outer pass and must stay intact.
+        if (!_passCalledUserRoutine.TryPop(out bool calledUserRoutine) || !calledUserRoutine) {
+            return;
+        }
         RestoreRegisters();
         _userHandlerIsBeingCalled = false;
     }
@@ -317,7 +328,7 @@ public class MouseDriver : IMouseDriver {
 
     /// <inheritdoc />
     public short GetDeltaYMickeys() {
-        double deltaYPixels = _mouseDevice.DeltaY * _vgaMode.Height;
+        double deltaYPixels = _mouseDevice.DeltaY * _screenHeight;
         double deltaYMickeys = _mouseDevice.VerticalMickeysPerPixel * deltaYPixels;
         return (short)deltaYMickeys;
     }
@@ -329,28 +340,20 @@ public class MouseDriver : IMouseDriver {
 
     /// <inheritdoc />
     public void Reset() {
-        _vgaMode = _vgaFunctions.GetCurrentMode();
+        _screenHeight = _vgaFunctions.GetCurrentMode().Height;
         _mouseCursorHidden = -1;
         _gui?.HideMouseCursor();
         CurrentMinX = 0;
         CurrentMinY = 0;
         CurrentMaxX = VirtualScreenWidth - 1;
-        CurrentMaxY = _vgaMode.Height - 1;
-        SetCursorPosition(VirtualScreenWidth / 2, _vgaMode.Height / 2);
+        CurrentMaxY = _screenHeight - 1;
+        SetCursorPosition(VirtualScreenWidth / 2, _screenHeight / 2);
         HorizontalMickeysPerPixel = 8;
         VerticalMickeysPerPixel = 16;
         DoubleSpeedThreshold = 64;
 
-        ResetCounters(_buttonsPressCounts);
-        ResetCounters(_buttonsReleaseCounts);
-    }
-
-    private static void ResetCounters(Dictionary<MouseButton, MouseButtonPressCount> dict) {
-        foreach (MouseButtonPressCount entry in dict.Values) {
-            entry.PressCount = 0;
-            entry.LastPressedX = 0;
-            entry.LastPressedY = 0;
-        }
+        RestoreCounters(_buttonsPressCounts, default);
+        RestoreCounters(_buttonsReleaseCounts, default);
     }
 
     private void OnVideoModeChanged(object? sender, VideoModeChangedEventArgs e) {
@@ -375,47 +378,118 @@ public class MouseDriver : IMouseDriver {
     }
 
     private void RestoreRegisters() {
-        if (_savedRegisters == null) {
+        if (_savedRegisters is not { } savedRegisters) {
             return;
         }
-        _state.ES = _savedRegisters.Es;
-        _state.DS = _savedRegisters.Ds;
-        _state.DI = _savedRegisters.Di;
-        _state.SI = _savedRegisters.Si;
-        _state.BP = _savedRegisters.Bp;
-        _state.SP = _savedRegisters.Sp;
-        _state.BX = _savedRegisters.Bx;
-        _state.DX = _savedRegisters.Dx;
-        _state.CX = _savedRegisters.Cx;
-        _state.AX = _savedRegisters.Ax;
+        _state.ES = savedRegisters.Es;
+        _state.DS = savedRegisters.Ds;
+        _state.DI = savedRegisters.Di;
+        _state.SI = savedRegisters.Si;
+        _state.BP = savedRegisters.Bp;
+        _state.SP = savedRegisters.Sp;
+        _state.BX = savedRegisters.Bx;
+        _state.DX = savedRegisters.Dx;
+        _state.CX = savedRegisters.Cx;
+        _state.AX = savedRegisters.Ax;
         // Make sure we cant restore them twice.
         // This could happen when a program disables the mouse via event mask. In this case, save would not be called and we would create a mess by restoring old values unrelated to the call.
         _savedRegisters = null;
     }
 
-    private record MouseRegisters(ushort Es, ushort Ds, ushort Di, ushort Si, ushort Bp, ushort Sp, ushort Bx, ushort Dx, ushort Cx, ushort Ax);
+    /// <summary>
+    ///     Captures the state of the mouse driver.
+    /// </summary>
+    /// <returns>The state of the driver.</returns>
+    public MouseDriverState CaptureState() {
+        // ToArray lists a stack from the top, which is the innermost pass.
+        bool[] passesInProgress = _passCalledUserRoutine.ToArray();
+        Array.Reverse(passesInProgress);
+        return new MouseDriverState(
+            CaptureCounters(_buttonsPressCounts),
+            CaptureCounters(_buttonsReleaseCounts),
+            _mouseCursorHidden,
+            _userCallback,
+            _screenHeight,
+            CurrentMinX,
+            CurrentMaxX,
+            CurrentMinY,
+            CurrentMaxY,
+            _userHandlerIsBeingCalled,
+            _savedRegisters,
+            ImmutableArray.Create(passesInProgress));
+    }
+
+    /// <summary>
+    ///     Puts the mouse driver back in a captured state.
+    /// </summary>
+    /// <remarks>
+    ///     When the cursor visibility differs from the one before the call, the GUI is told to show or hide the
+    ///     cursor. The flag the GUI keeps about whether a user routine was ever registered is left as it is.
+    /// </remarks>
+    /// <param name="state">State captured by <see cref="CaptureState" />.</param>
+    public void RestoreState(MouseDriverState state) {
+        bool wasCursorShown = _mouseCursorHidden == 0;
+        RestoreCounters(_buttonsPressCounts, state.ButtonPresses);
+        RestoreCounters(_buttonsReleaseCounts, state.ButtonReleases);
+        _mouseCursorHidden = state.CursorHiddenCounter;
+        _userCallback = state.UserCallback;
+        _screenHeight = state.ScreenHeight;
+        CurrentMinX = state.MinX;
+        CurrentMaxX = state.MaxX;
+        CurrentMinY = state.MinY;
+        CurrentMaxY = state.MaxY;
+        _userHandlerIsBeingCalled = state.IsUserRoutineRunning;
+        _savedRegisters = state.SavedRegisters;
+        _passCalledUserRoutine.Clear();
+        foreach (bool calledUserRoutine in state.PassesInProgress) {
+            _passCalledUserRoutine.Push(calledUserRoutine);
+        }
+
+        bool isCursorShown = _mouseCursorHidden == 0;
+        if (isCursorShown && !wasCursorShown) {
+            _gui?.ShowMouseCursor();
+        } else if (!isCursorShown && wasCursorShown) {
+            _gui?.HideMouseCursor();
+        }
+    }
+
+    private static MouseButtonCountersState CaptureCounters(
+        Dictionary<MouseButton, MouseButtonCounterState> counters) {
+        return new MouseButtonCountersState(counters[MouseButton.Left], counters[MouseButton.Right],
+            counters[MouseButton.Middle]);
+    }
+
+    private static void RestoreCounters(Dictionary<MouseButton, MouseButtonCounterState> counters,
+        MouseButtonCountersState state) {
+        counters[MouseButton.Left] = state.Left;
+        counters[MouseButton.Right] = state.Right;
+        counters[MouseButton.Middle] = state.Middle;
+    }
 
     /// <inheritdoc />
     public SegmentedAddress WriteAssemblyInRam(MemoryAsmWriter memoryAsmWriter) {
         // Mouse driver implementation:
         //  - Create a FAR ret which is the default user handler (called when program does not provide anything else)
         //  - Create a callback (0xFE) that will call the BeforeUserHandlerExecution method
-        //  - Create a modifiable Far call instruction that is calling the default handler
+        //  - Create a memory-indirect Far call CS:[disp16] reading a switchable pointer
         //  - Create a callback (0xFF) that does the cleanup with AfterUserHandlerExecution
         //  - Create a FAR ret
+        //  - Create the 4-byte far pointer the call reads, after the FAR ret so it is never executed
 
         // Write ASM
-        // Default user handler: nothing, just a far ret. 
+        // Default user handler: nothing, just a far ret.
         _userHandlerAddressSwitcher.DefaultAddress = memoryAsmWriter.CurrentAddress;
         memoryAsmWriter.WriteFarRet();
 
         SegmentedAddress driverAddress = memoryAsmWriter.CurrentAddress;
         memoryAsmWriter.RegisterAndWriteCallback(CallbackNumbers.MouseBeforeUserHandler, BeforeUserHandlerExecution);
-        // Far call to default handler, can be changed via _inMemoryAddressSwitcher
-        memoryAsmWriter.WriteFarCallToSwitcherDefaultAddress(_userHandlerAddressSwitcher);
+        // Far call through the switchable pointer, can be changed via _inMemoryAddressSwitcher
+        memoryAsmWriter.WriteCsIndirectFarCallToSwitcherDefaultAddress(_userHandlerAddressSwitcher);
         memoryAsmWriter.RegisterAndWriteCallback(CallbackNumbers.MouseAfterUserHandler, AfterUserHandlerExecution);
         // Far ret to return to caller
         memoryAsmWriter.WriteFarRet();
+        // The far pointer the call reads; sits after the FAR ret, outside any instruction path
+        memoryAsmWriter.WriteSwitcherPointer(_userHandlerAddressSwitcher);
         return driverAddress;
     }
 }

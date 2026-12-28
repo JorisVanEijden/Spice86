@@ -49,6 +49,7 @@ public class Renderer : IVgaRenderer {
     private int _frameOutputRepeat;
     private bool _frameInGraphicsMode;
     private bool _frameIn256ColorMode;
+    private bool _frameInLinear256ColorMode;
 
     // Mutable state (advances per scanline via RenderScanline).
     private int _frameRowMemoryAddressCounter;
@@ -90,6 +91,11 @@ public class Renderer : IVgaRenderer {
         memory.RegisterMapping(videoBaseAddress, _memory.Size, _memory);
     }
 
+    /// <summary>
+    ///     The video memory the renderer draws from, mapped at A0000h.
+    /// </summary>
+    public VideoMemory VideoMemory => _memory;
+
     /// <inheritdoc />
     public int Width => FrameInfo.Width;
 
@@ -98,7 +104,9 @@ public class Renderer : IVgaRenderer {
 
     private int CalculateWidth() {
         if (_state.GraphicsControllerRegisters.MiscellaneousGraphicsRegister.GraphicsMode) {
-            int pixelsPerClock = _state.GraphicsControllerRegisters.GraphicsModeRegister.In256ColorMode ? 4 : 8;
+            bool isStandard256ColorMode = _state.GraphicsControllerRegisters.GraphicsModeRegister.In256ColorMode
+                && !_state.SuperVgaRegisters.IsLinear256ColorMode;
+            int pixelsPerClock = isStandard256ColorMode ? 4 : 8;
             return (_state.CrtControllerRegisters.HorizontalDisplayEnd + 1) * pixelsPerClock;
         }
         return (_state.GeneralRegisters.MiscellaneousOutput.ClockSelect, _state.SequencerRegisters.ClockingModeRegister.HalfDotClock) switch {
@@ -171,6 +179,7 @@ public class Renderer : IVgaRenderer {
         _framePhysicalScanline = 0;
         _frameInGraphicsMode = _state.GraphicsControllerRegisters.MiscellaneousGraphicsRegister.GraphicsMode;
         _frameIn256ColorMode = _frameInGraphicsMode && _state.GraphicsControllerRegisters.GraphicsModeRegister.In256ColorMode;
+        _frameInLinear256ColorMode = _frameIn256ColorMode && _state.SuperVgaRegisters.IsLinear256ColorMode;
         int requiredSize = width * height;
         if (requiredSize <= 0) {
             _frameActive = false;
@@ -427,6 +436,16 @@ public class Renderer : IVgaRenderer {
             return;
         }
 
+        if (_frameInLinear256ColorMode) {
+            int memoryEnd = _memory.VRam.Length / 4;
+            int start = memoryAddressCounter % memoryEnd;
+            int length = visibleChars * 2;
+            int lengthBeforeEnd = Math.Min(length, memoryEnd - start);
+            RenderContiguous256(target, ref destAddr, paletteMap, start, lengthBeforeEnd);
+            RenderContiguous256(target, ref destAddr, paletteMap, 0, length - lengthBeforeEnd);
+            return;
+        }
+
         // Fast path: when addresses are contiguous (Byte mode, mask == 0),
         // hand a single VRAM span to the SIMD renderer (zero-copy).
         if (_frameCharacterClockMask == 0) {
@@ -450,7 +469,7 @@ public class Renderer : IVgaRenderer {
     }
 
     private void RenderContiguous256(Span<uint> target, ref int destAddr, uint[] paletteMap,
-        ushort startPhysical, int visibleChars) {
+        int startPhysical, int visibleChars) {
         int vramLinearStart = startPhysical * 4;
         int vramByteCount = visibleChars * 4;
 
@@ -520,7 +539,8 @@ public class Renderer : IVgaRenderer {
         if (_framePixelPanningCompatibility && !_frameAboveLineCompare) {
             return 0;
         }
-        return in256ColorMode ? panUnits / 2 : panUnits;
+        bool hasTwoPanUnitsPerPixel = in256ColorMode && !_frameInLinear256ColorMode;
+        return hasTwoPanUnitsPerPixel ? panUnits / 2 : panUnits;
     }
 
     /// <summary>

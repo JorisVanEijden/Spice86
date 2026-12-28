@@ -46,11 +46,13 @@ internal sealed class CfgPartitionRootCollector {
             }
         }
 
-        // Only aligned continuations suppress RetTarget root promotion.
+        // Only continuations that stay in the caller's activation suppress RetTarget root promotion.
         // Misaligned continuations are not ownership-preserving, so their target blocks must
         // become roots (via RetTarget below) to avoid ownerless blocks.
+        // A ReturnJump target is a root even at a continuation: no call takes the jump back into the
+        // caller's activation.
         HashSet<int> callContinuationTargets = edgeIndex.EdgeRecords
-            .Where(e => e.Kind == ClassifiedEdgeKind.CallContinuation)
+            .Where(e => e.Kind == ClassifiedEdgeKind.CallContinuation || e.Kind == ClassifiedEdgeKind.RedirectedCallContinuation)
             .Select(e => e.TargetBlock.Id)
             .ToHashSet();
 
@@ -61,7 +63,14 @@ internal sealed class CfgPartitionRootCollector {
             } else if (edge.Kind == ClassifiedEdgeKind.CpuFault) {
                 CfgPartitionRoot root = GetOrAddRoot(rootsByBlockId, edge.TargetBlock, CfgCodePartitionKind.Observed, functionCatalogue);
                 root.AddEntry(edge.TargetNode, CfgCodePartitionEntryKind.ExecutionContextEntry);
-            } else if (edge.Kind == ClassifiedEdgeKind.RetTarget && !callContinuationTargets.Contains(edge.TargetBlock.Id)) {
+            } else if (edge.Kind == ClassifiedEdgeKind.CallbackMovedTarget) {
+                // A stub callback moved CS:IP to a fresh execution context (an EXEC child's
+                // entry, a terminate's resume landing): the target is its own partition's entry,
+                // not code inlined in the stub's activation.
+                CfgPartitionRoot root = GetOrAddRoot(rootsByBlockId, edge.TargetBlock, CfgCodePartitionKind.Observed, functionCatalogue);
+                root.AddEntry(edge.TargetNode, CfgCodePartitionEntryKind.ExecChildEntry);
+            } else if (edge.Kind == ClassifiedEdgeKind.ReturnJump
+                || (edge.Kind == ClassifiedEdgeKind.RetTarget && !callContinuationTargets.Contains(edge.TargetBlock.Id))) {
                 CfgPartitionRoot root = GetOrAddRoot(rootsByBlockId, edge.TargetBlock, CfgCodePartitionKind.Observed, functionCatalogue);
                 root.AddEntry(edge.TargetNode, CfgCodePartitionEntryKind.ReturnTargetEntry);
             }

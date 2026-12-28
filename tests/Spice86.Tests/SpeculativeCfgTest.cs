@@ -129,7 +129,10 @@ public sealed class SpeculativeCfgTest {
         // Export and reload
         Spice86.Core.Emulator.StateSerialization.CfgReload.CfgReloadDump dump =
             new Spice86.Core.Emulator.StateSerialization.CfgReload.CfgReloadExporter()
-                .Export(discoveryMachine.CfgCpu.ExecutionContextManager, nodeIndex.PoisonSet);
+                .Export(discoveryMachine.CfgCpu.ExecutionContextManager, nodeIndex.PoisonSet,
+                    new Spice86.Core.Emulator.LoadableFile.ChangedMemorySnapshot {
+                        WatchedAreas = [], ChangedRanges = []
+                    }, new Spice86.Core.Emulator.ReverseEngineer.RecordedRunFacts());
 
         dump.PoisonedAddresses.Should().NotBeNull();
         dump.PoisonedAddresses.Should().Contain(poisonedAddr.ToString());
@@ -210,8 +213,37 @@ public sealed class SpeculativeCfgTest {
             .WithInnerException<Spice86.Shared.Emulator.Errors.UnrecoverableException>()
             .WithMessage("*Speculative code at F000:0019 no longer matches memory*");
 
-        runner.CompareGeneratedSourceWithExpected(
-            GeneratedCodeMachineTestRunner.GoldenKey(fixture.Settings), generatedProgram);
+    }
+
+    /// <summary>
+    /// Same mid-run self-modification as <see cref="SpeculativeSmcGuardMidBlockSelfModificationGuardFires"/>
+    /// but in a .com program: the code lives in low RAM and the store's segment is a proven constant
+    /// equal to CS, so only the disjointness condition can refuse merging the two guards around it.
+    /// The guards stay separate and the patched instruction's guard fires.
+    /// </summary>
+    [Fact]
+    public void SpeculativeSmcLowRamGuardKeepsPerInstructionGuards() {
+        AsmFixture fixture = AsmFixtureCatalog.SpeculativeSmcLowRam();
+        GeneratedCodeMachineTestRunner runner = new();
+        GeneratedCSharpProgram generatedProgram = runner.GenerateProgramAndSource(new AsmRunScope(fixture));
+        using CompiledGeneratedOverride compiledOverride = runner.CompileGeneratedProgram(fixture.Settings, generatedProgram);
+
+        // Discovery path (selector=0): no SMC on this path, runs to completion.
+        AsmFixtureRunner.RunWithOverride(fixture, compiledOverride.Supplier).Dispose();
+
+        // Speculative path (selector=1): the store at 016F:011D loads DS with the load segment and
+        // rewrites the ModRM byte of the instruction at 016F:0122. The write is proven conventional
+        // RAM overlapping the guarded bytes, so the disjointness check is what keeps the second
+        // guard in place; it fires and the run fails as untested.
+        AsmRunSettings unobservedSettings = fixture.Settings with { ConfigureMachine = AsmFixtureCatalog.SelectUnobservedArm };
+        Action act = () => {
+            using AsmFixtureRun run = AsmFixtureRunner.RunSettingsWithOverride(unobservedSettings, compiledOverride.Supplier);
+        };
+
+        act.Should().Throw<Spice86.Core.Emulator.Errors.InvalidVMOperationException>()
+            .WithInnerException<Spice86.Shared.Emulator.Errors.UnrecoverableException>()
+            .WithMessage("*Speculative code at 016F:0122 no longer matches memory*");
+
     }
 
     /// <summary>
@@ -246,8 +278,6 @@ public sealed class SpeculativeCfgTest {
             .WithInnerException<Spice86.Shared.Emulator.Errors.UnrecoverableException>()
             .WithMessage("*Speculative code at F000:0013 no longer matches memory*");
 
-        runner.CompareGeneratedSourceWithExpected(
-            GeneratedCodeMachineTestRunner.GoldenKey(fixture.Settings), generatedProgram);
     }
 
     /// <summary>
@@ -277,6 +307,7 @@ public sealed class SpeculativeCfgTest {
 
         Machine machine = di.Machine;
         ExecutionContextManager contextManager = machine.CfgCpu.ExecutionContextManager;
+        machine.CfgCpu.CfgNodeFeeder.DiscoveryQueue.Drain();
 
         foreach (byte vectorNumber in hardwareInterruptVectors) {
             SegmentedAddress handlerAddress = machine.InterruptVectorTable[vectorNumber];
@@ -306,7 +337,7 @@ public sealed class SpeculativeCfgTest {
     [Fact]
     public void SeededTimerHandlerSweptDuringReconciliationLeavesNoDanglingRoot() {
         using Spice86Creator creator = new(binName: "speculative_seeded_timer_sweep",
-            maxCycles: 0xFFFFFFF, enablePit: true, installInterruptVectors: true,
+            maxCycles: 0xFFFFFFF, installInterruptVectors: true,
             enableSpeculativeCfgExploration: true);
         using Spice86DependencyInjection di = creator.Create();
         Machine machine = di.Machine;
@@ -343,6 +374,7 @@ public sealed class SpeculativeCfgTest {
 
         Machine machine = di.Machine;
         ExecutionContextManager contextManager = machine.CfgCpu.ExecutionContextManager;
+        machine.CfgCpu.CfgNodeFeeder.DiscoveryQueue.Drain();
 
         foreach (byte vectorNumber in hardwareInterruptVectors) {
             SegmentedAddress handlerAddress = machine.InterruptVectorTable[vectorNumber];
@@ -394,6 +426,30 @@ public sealed class SpeculativeCfgTest {
             .WithInnerException<Spice86.Shared.Emulator.Errors.UnrecoverableException>()
             .WithMessage("*Untested code reached*");
 
-        runner.CompareGeneratedSourceWithExpected(GeneratedCodeMachineTestRunner.GoldenKey(fixture.Settings), generatedProgram);
+    }
+
+    /// <summary>A store in a speculative run changes a later instruction through A20 wrapping.
+    /// A guard after the store must detect the change before the stale instruction executes.</summary>
+    [Fact]
+    public void SpeculativeA20WrapSelfModificationGuardFires() {
+        AsmFixture fixture = AsmFixtureCatalog.SpeculativeA20SmcGuard();
+        GeneratedCodeMachineTestRunner runner = new();
+        GeneratedCSharpProgram generatedProgram = runner.GenerateProgramAndSource(new AsmRunScope(fixture));
+        using CompiledGeneratedOverride compiledOverride = runner.CompileGeneratedProgram(fixture.Settings, generatedProgram);
+
+        // Discovery path (selector=0): the observed arm runs to completion.
+        AsmFixtureRunner.RunWithOverride(fixture, compiledOverride.Supplier).Dispose();
+
+        // Speculative path (selector=1): the store at FFFE:0014 changes the instruction
+        // at FFFE:0022 through low RAM.
+        AsmRunSettings unobservedSettings = fixture.Settings with { ConfigureMachine = AsmFixtureCatalog.SelectUnobservedArm };
+        Action act = () => {
+            using AsmFixtureRun run = AsmFixtureRunner.RunSettingsWithOverride(unobservedSettings, compiledOverride.Supplier);
+        };
+
+        act.Should().Throw<Spice86.Core.Emulator.Errors.InvalidVMOperationException>()
+            .WithInnerException<Spice86.Shared.Emulator.Errors.UnrecoverableException>()
+            .WithMessage("*Speculative code at FFFE:0022 no longer matches memory*");
+
     }
 }

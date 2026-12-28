@@ -55,7 +55,7 @@ Spice86 also dumps Ghidra-compatible symbols, so you can **optionally** load the
 | Command Line | Use `--RecordedDataDirectory` to specify the base dump location |
 | Default Location | Current directory if neither of the above is specified |
 
-**Note:** Regardless of the base directory setting, dumps are always placed in a subdirectory named with the program's SHA-256 hash. This ensures that multiple executables from the same game (e.g., SETUP.EXE, GAME.EXE) have isolated dump folders.
+**Note:** Regardless of the base directory setting, dumps are always placed in a subdirectory named with the SHA-256 hash of the program and its emulation options. This ensures that multiple executables from the same game (e.g., SETUP.EXE, GAME.EXE) and runs with different emulation options have isolated dump folders.
 
 The emulator dumps the following files:
 
@@ -131,9 +131,13 @@ Spice86 -e program.exe --CpuHeavyLog \
   -p, --ProgramEntryPointSegment     (Default: 4096) Segment where to load the program. DOS PSP and MCB will be created before it.
   -u, --UseCodeOverride              (Default: true) <true or false> if false it will use the names provided by overrideSupplierClassName but not the code
   -i, --InstructionTimeScale        <number of instructions that have to be executed by the emulator to consider a second passed> if blank will use time based timer.
-  --ClockJitterSeed <CLOCKJITTERSEED> Optional integer seed enabling small deterministic clock jitter (±0.01 ms). Omit to disable.
+  --ClockJitterSeed <CLOCKJITTERSEED> Optional integer seed enabling a small deterministic clock jitter (0 to 0.01 ms, a function of the emulated time). Omit to disable.
+  --ReproducibleRun <CYCLESPERSECOND> Deterministic run preset: sets --InstructionTimeScale to <CYCLESPERSECOND>, --RenderingMode Sync, and --ClockStartTime to 1993-06-01T00:00:00Z when omitted, and writes the applied host input events to spice86dumpInputRecording.jsonl with the other dump files. Cannot be combined with --InstructionTimeScale, --Cycles, or --RenderingMode Async. Note: CD audio advances on the mixer thread and is out of scope for deterministic replay.
+  --ReplayInput <REPLAYINPUT>        Path to a recorded input JSON Lines file (spice86dumpInputRecording.jsonl) to replay. Live host input is ignored until all recorded events are applied.
+  --ReplayInputBy <REPLAYINPUTBY>    (Default: Cycle) Key used to schedule replayed events: Cycle (exact at the same speed and mode) or Time (best effort by emulated time).
+  --GeneratedCode <LIST>             Comma list selecting what generated overrides contain: +name enables, -name disables (no sign enables), applied left to right. Names: AsmComments, AsmExact (machine state equals the ASM state after every instruction; turns DeviceOperations off, refuses it and AssumeAbandonedStackSlotsUnobserved), InstructionProbes (each instruction reports its address before it runs), CheckBuild (a preset for the service-call notifications, branch probes and split port accesses of a check build), BranchProbes, ServiceCallNotifications, DeviceOperations, AssumeUnknownMemoryIsRam, AssumeAccessesStayInSegment, AssumeAbandonedStackSlotsUnobserved, AssumeSavedSlotsWrittenOnlyByPops. Every dump writes manifest.json next to the sources, whatever the selection.
   --ClockStartTime <CLOCKSTARTTIME> Optional UTC start date/time for the emulated clock (parseable by DateTime.Parse, e.g. 1993-06-01T00:00:00Z). When omitted defaults to the current UTC time.
-  -t, --TimeMultiplier               (Default: 1) <time multiplier> if >1 will go faster, if <1 will go slower.
+  -t, --TimeMultiplier               (Default: 1) Scales emulated time: if >1 emulated time goes faster, if <1 slower, 0 stops emulated time.
   -h, --HeadlessMode [Mode]          (Default: false) Headless mode. The mode 'Minimal' does not use any UI components, 'Avalonia' uses the full UI and consumes a bit more memory.
   -l, --VerboseLogs                  (Default: false) Enable verbose level logs
   -w, --WarningLogs                  (Default: false) Enable warning level logs
@@ -145,12 +149,15 @@ Spice86 -e program.exe --CpuHeavyLog \
   --ReloadCfgGraph                   (Default: true) Reload the previously dumped CFG instruction graph (spice86dumpCfgReload.json) at startup so explored program structure is preserved across runs. No-op if the file is absent.
   --AsmRenderingStyle                Style of the ASM rendering. Spice86 or DosBox.
   --StructureFile                    Path to a C header file that describes the structures in the application. Works best with exports from IDA or Ghidra
-  --mcp-http-port                    (Default: 8081) Port for the MCP HTTP server
+  --McpHttpPort                      (Default: 8081) Port for the MCP HTTP server. If 0, the MCP server is disabled.
   --RenderingMode                    (Default: Async) Selects the VGA rendering mode. Sync fires VGA events on the emulation thread for determinism; The default mode is for performance.
    --JitMode                         (Default: InterpretedThenCompiled) Controls how the JIT compiler handles instruction execution delegates.
    --AllowIvtAddress0                (Default: false) Controls whether an INT instruction whose IVT entry is 0:0 is treated as valid.
+   --JitGeneratorIr                  (Default: false) Executes each instruction's execution AST after the IR round trip the code generator uses, with ALU calls expanded inline. For checking that round trip; makes compiled instructions bigger.
   --version                          Display version information.
 ```
+
+In headless mode, the exit code is not 0 when the program cannot be started or when the emulation fails. A batch file continues after a program that cannot be loaded, and counts as not started only when none of its programs can be loaded.
 
 ### Sound Blaster and OPL/Adlib Gold Options
 
@@ -213,7 +220,7 @@ Searching for a sequence of bytes in memory (start address 0, length F0000, asci
 
 GDB does not support x86 real mode segmented addressing, so pointers need to refer to the actual physical address in memory. VRAM at address A000:0000 would be 0xA0000 in GDB.
 
-Similarly, The $pc variable in GDB will be exposed by Spice86 as the physical address pointed by CS:IP.
+Similarly, The $pc variable in GDB will be exposed by Spice86 as the physical address pointed by CS:IP. Setting $pc also takes a physical address: IP changes, and CS changes too when the address is outside the current code segment. Setting $cs keeps $pc when the new segment can reach that address; otherwise IP stays the same. An address above 0x10FFEF (FFFF:FFFF) or a $cs above 0xFFFF is refused with an error.
 
 ### Custom GDB commands (where the magic happens)
 
@@ -282,7 +289,7 @@ Also, while in Seer, set Settings/Configuration/Assembly/Disassembly Mode to
 |  | No paging support |
 | **Graphics** | Text modes, VGA, EGA, and CGA implemented |
 |  | EGA and CGA modes are best effort (you may find bugs) |
-|  | VESA VBE 1.2 is supported |
+|  | VESA VBE 1.2 is supported, with modes 100h (640x400x256), 101h (640x480x256) and 102h (800x600x16) |
 | **DOS** | Largely complete DOS and INT 21h implementation (DOS 5.0) |
 | **Input** | Keyboard and mouse supported |
 |  | No joystick support |
@@ -321,7 +328,7 @@ When Spice86 exits, it dumps its data (memory dump, execution flow, CFG) and gen
 
 The generated project under `GeneratedProject/` is immediately runnable and already overrides the explored assembly with equivalent C#. From there you rewrite the generated functions, function by function, to discover and document the program's intent. This is well suited to LLM assistance.
 
-See [Generated C# override project](#generated-c-override-project) for how to run it and [Overriding emulated code with C# code](#overriding-emulated-code-with-c-code) for the override API.
+See [Generated C# override project](#generated-c-override-project) for how to run it and [Overriding emulated code with C# code](#overriding-emulated-code-with-c-code) for the override API. [doc/codegenIdioms.md](doc/codegenIdioms.md) shows small examples of the code the generator produces.
 
 Optionally, you can also open the memory dump in [Ghidra](https://github.com/NationalSecurityAgency/ghidra) with the [spice86-ghidra-plugin](https://github.com/OpenRakis/spice86-ghidra-plugin) for additional static analysis (see [Ghidra plugin](#ghidra-plugin)).
 
@@ -333,9 +340,13 @@ Two artifacts are produced in the dump folder:
 
 - **spice86dumpCfgGeneratedOverrides.cs**: the generated overrides on their own (a `CfgGeneratedOverrideSupplier` plus a `CfgGeneratedOverrides : CSharpOverrideHelper` mapping every discovered function via `DefineFunction`).
 - **GeneratedProject/**: a self-contained, runnable project wrapping those overrides:
-  - `Spice86.Generated.csproj` references the Spice86 GUI project, so the build always matches the running emulator.
+  - `Spice86.Generated.csproj` references the Spice86 GUI project when Spice86 runs from its source tree, and otherwise the `Spice86` NuGet package with exactly the version of the running emulator. The packages of the development builds (for example `16.1.0-f668c97`) are on GitHub Packages. To restore them, add `https://nuget.pkg.github.com/OpenRakis/index.json` as a NuGet source, with a GitHub personal access token (classic) that has the `read:packages` scope (see [GitHub's instructions](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-nuget-registry)).
   - `Program.cs` forwards all your arguments to Spice86 and defaults in `--OverrideSupplierClassName`, `--UseCodeOverride true`, and the program's `--ExpectedChecksum` (so the overrides cannot run against a different binary).
   - `CfgGeneratedOverrides.cs` contains the generated overrides.
+
+When no instruction ran (for example a dump taken before the program starts) and no recorded CFG was reloaded, there is no code to generate. There is none either when the recorded CFG cannot be partitioned into functions, which is an error in Spice86. The dump then logs a warning, `CfgGeneratedOverrides.cs` in `spice86dumpCfgGeneratedOverrides/` holds only a comment that says why, and `GeneratedProject/` is not written. A project of an earlier dump stays there, with your changes.
+
+A dump that has code overwrites the generated files in `GeneratedProject/`, and removes the `CfgGeneratedOverrides.*.cs` files of an earlier dump that it does not write again, because they would not compile. Save your changes first, for example in version control.
 
 Run it like a normal .NET project, passing the path to your executable:
 
@@ -483,7 +494,7 @@ You can pass arguments (max 127 chars!) to the emulated program with the option 
 
 The emulated Timer hardware of the PC (Intel 8259) supports measuring time from either:
 
-- The real elapsed time. Speed can be altered with parameter **--TimeMultiplier**.
+- The real elapsed time. Speed can be altered with parameter **--TimeMultiplier** (0 stops emulated time).
 - The number of instructions the emulated CPU executed. This is the behaviour that is activated with parameter **--InstructionTimeScale** and is forced when in GDB mode so that you can debug with peace of mind without the timer triggering.
 
 Compatibility list available [here](COMPATIBILITY.md).
@@ -522,7 +533,7 @@ Importing the dump into Ghidra is **optional**. Spice86 already generates a runn
 
 This uses Ghidra and Java 17.
 
-Before using it, define an environnement variable named SPICE86_DUMPS_FOLDER pointing to a folder where the Spice86 dumps are located.
+Before using it, define an environment variable named SPICE86_DUMPS_FOLDER pointing to a folder where the Spice86 dumps are located.
 They are generated on exit.
 
 General procedure, in order:
@@ -579,7 +590,7 @@ The NukedOpl3 port to C# was done by codeEngine. It is bit-accurate. Thanks a lo
 
 The DOS implementation is heavily inspired by the clean code from FreeDOS, and DOSBox Staging.
 
-The implementations of MSCDEX, CDDA, Floppy emulation, CD images support, CD drive emulation all used DOSBox Staging as a model (even if the architecture is different), escpecially for conformance about expected behavior (ie. IOCTL).
+The implementations of MSCDEX, CDDA, Floppy emulation, CD images support, CD drive emulation all used DOSBox Staging as a model (even if the architecture is different), especially for conformance about expected behavior (ie. IOCTL).
 
 The BIOS implementation draws heavily from SeaBIOS, IBM PC BIOS reconstructionns, and sometimes DOSBox Staging.
 

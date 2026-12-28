@@ -1,11 +1,11 @@
 using Microsoft.Extensions.Logging;
 namespace Spice86.Core.Emulator.InterruptHandlers.VGA;
 
-
 using Spice86.Core.Emulator.CPU;
 using Spice86.Core.Emulator.Devices.Video;
 using Spice86.Core.Emulator.Function;
 using Spice86.Core.Emulator.InterruptHandlers.Bios.Structures;
+using Spice86.Core.Emulator.InterruptHandlers.Common.Contracts;
 using Spice86.Core.Emulator.InterruptHandlers.VGA.Data;
 using Spice86.Core.Emulator.InterruptHandlers.VGA.Enums;
 using Spice86.Core.Emulator.InterruptHandlers.VGA.Records;
@@ -41,7 +41,16 @@ public class VgaBios : InterruptHandler, IVideoInt10Handler, IVesaBiosExtension 
         /// <summary>
         /// "Function 02h - Set Super VGA video mode"
         /// </summary>
-        SetMode = 0x02
+        SetMode = 0x02,
+        /// <summary>
+        /// "Function 05h - CPU Video Memory Window Control"
+        /// </summary>
+        WindowControl = 0x05
+    }
+
+    private enum VbeWindowOperation : byte {
+        Select = 0x00,
+        Return = 0x01
     }
 
     /// <summary>
@@ -129,9 +138,8 @@ public class VgaBios : InterruptHandler, IVideoInt10Handler, IVesaBiosExtension 
         /// "The TotalMemory field indicates the amount of memory installed on the VGA
         /// board. Its value represents the number of 64kb blocks of memory currently
         /// installed."
-        /// Total memory: 256KB = 4 blocks of 64KB each.
         /// </summary>
-        public const ushort TotalMemory256KB = 4;
+        public const ushort TotalMemory = VideoMemory.BankCount;
 
         /// <summary>
         /// OEM identification string for Spice86 VBE implementation.
@@ -178,10 +186,36 @@ public class VgaBios : InterruptHandler, IVideoInt10Handler, IVesaBiosExtension 
         public const ushort VesaMode800x600x16 = 0x102;
 
         /// <summary>
+        /// VESA mode 100h: 640x400, 256 colors (packed pixel).
+        /// </summary>
+        public const ushort VesaMode640x400x256 = 0x100;
+
+        /// <summary>
+        /// VESA mode 101h: 640x480, 256 colors (packed pixel).
+        /// </summary>
+        public const ushort VesaMode640x480x256 = 0x101;
+
+        /// <summary>
+        /// Internal mode 5Eh corresponding to VESA mode 100h (640x400x256).
+        /// </summary>
+        public const int InternalMode640x400x256 = 0x5E;
+
+        /// <summary>
+        /// Internal mode 5Fh corresponding to VESA mode 101h (640x480x256).
+        /// </summary>
+        public const int InternalMode640x480x256 = 0x5F;
+
+        /// <summary>
         /// Internal VGA mode 6Ah corresponding to VESA mode 102h (800x600x16).
         /// </summary>
         public const int InternalMode800x600x16 = 0x6A;
     }
+
+    private static readonly ushort[] SupportedVesaModes = [
+        VbeConstants.VesaMode640x400x256,
+        VbeConstants.VesaMode640x480x256,
+        VbeConstants.VesaMode800x600x16
+    ];
 
     /// <summary>
     /// VBE Mode Info Block constants.
@@ -294,19 +328,18 @@ public class VgaBios : InterruptHandler, IVideoInt10Handler, IVesaBiosExtension 
     /// <param name="functionHandlerProvider">Provides current call flow handler to peek call stack.</param>
     /// <param name="stack">The CPU stack.</param>
     /// <param name="state">The CPU state.</param>
+    /// <param name="serviceCallEvents">The service call events the handler reports its service calls to.</param>
     /// <param name="vgaFunctions">Provides vga functionality to use by the interrupt handler</param>
     /// <param name="biosDataArea">Contains the global bios data values</param>
     /// <param name="loggerService">The logger service implementation.</param>
-    public VgaBios(IMemory memory, IFunctionHandlerProvider functionHandlerProvider, Stack stack, State state, IVgaFunctionality vgaFunctions, BiosDataArea biosDataArea, ILogger loggerService)
-        : base(memory, functionHandlerProvider, stack, state, loggerService) {
+    public VgaBios(IMemory memory, IFunctionHandlerProvider functionHandlerProvider, Stack stack, State state, ServiceCallEvents serviceCallEvents, IVgaFunctionality vgaFunctions, BiosDataArea biosDataArea, ILogger loggerService)
+        : base(memory, functionHandlerProvider, stack, state, serviceCallEvents, loggerService) {
         _biosDataArea = biosDataArea;
         _vgaFunctions = vgaFunctions;
         _logger = loggerService;
         if (_logger.IsEnabled(LogLevel.Debug)) {
             _logger.LogDebug("Initializing VGA BIOS");
         }
-        FillDispatchTable();
-
         InitializeBiosArea();
         InitializeStaticFunctionalityTable();
     }
@@ -317,17 +350,26 @@ public class VgaBios : InterruptHandler, IVideoInt10Handler, IVesaBiosExtension 
     public override byte VectorNumber => 0x10;
 
     /// <inheritdoc />
+    [InterruptService(0x13, Reads = CpuValues.Ah | CpuValues.Al | CpuValues.Bx | CpuValues.Cx | CpuValues.Dx | CpuValues.Es | CpuValues.Bp, Memory = ServiceMemoryEffect.ReadWrite, Io = true)]
     public void WriteString() {
-        CursorPosition cursorPosition = new(State.DL, State.DH, State.BH);
-        ushort length = State.CX;
-        ushort segment = State.ES;
-        ushort offset = State.BP;
-        byte attribute = State.BL;
-        bool includeAttributes = (State.AL & BiosConstants.IncludeAttributesFlag) != 0;
-        bool updateCursorPosition = (State.AL & BiosConstants.UpdateCursorPositionFlag) != 0;
+        WriteString(State.AL, State.CX, State.DX, State.BX, State.BP, State.ES);
+    }
+
+    /// <summary>
+    ///     Writes the string at <paramref name="es"/>:<paramref name="bp"/> on page BH at row/column
+    ///     DH/DL, with mode selected by <paramref name="al"/>.
+    /// </summary>
+    public void WriteString(byte al, ushort cx, ushort dx, ushort bx, ushort bp, ushort es) {
+        CursorPosition cursorPosition = new((byte)dx, (byte)(dx >> 8), (byte)(bx >> 8));
+        ushort length = cx;
+        ushort segment = es;
+        ushort offset = bp;
+        byte attribute = (byte)bx;
+        bool includeAttributes = (al & BiosConstants.IncludeAttributesFlag) != 0;
+        bool updateCursorPosition = (al & BiosConstants.UpdateCursorPositionFlag) != 0;
         if (_logger.IsEnabled(LogLevel.Debug)) {
             uint address = MemoryUtils.ToPhysicalAddress(segment, offset);
-            string str = Memory.GetZeroTerminatedString(address, State.CX);
+            string str = Memory.GetZeroTerminatedString(address, cx);
             _logger.LogDebug("{ClassName} INT 10 13 {MethodName}: {String} at {X},{Y} attribute: 0x{Attribute:X2}",
                 nameof(VgaBios), nameof(WriteString), str, cursorPosition.X, cursorPosition.Y, includeAttributes ? "included" : attribute);
         }
@@ -335,231 +377,308 @@ public class VgaBios : InterruptHandler, IVideoInt10Handler, IVesaBiosExtension 
     }
 
     /// <inheritdoc />
+    [InterruptService(0x1A, Reads = CpuValues.Ah | CpuValues.Al | CpuValues.Bl, Writes = CpuValues.Ax | CpuValues.Bx, Memory = ServiceMemoryEffect.ReadWrite)]
     public void GetSetDisplayCombinationCode() {
-        switch (State.AL) {
+        (byte al, ushort? bx) = GetSetDisplayCombinationCode(State.AL, State.BL);
+        State.AL = al;
+        if (bx is { } bxValue) {
+            State.BX = bxValue;
+        }
+    }
+
+    /// <summary>
+    ///     Gets (operation 0) or sets (operation 1) the display combination code.
+    ///     Returns the AL result and the complete BX on a get, null BX on a set.
+    /// </summary>
+    public (byte status, ushort? displayCode) GetSetDisplayCombinationCode(byte operation, byte displayCode) {
+        switch (operation) {
             case 0x00: {
-                    State.AL = BiosConstants.FunctionSupported;
-                    State.BL = _biosDataArea.DisplayCombinationCode;
-                    State.BH = BiosConstants.NoSecondaryDisplay;
+                    ushort bx = (ushort)((BiosConstants.NoSecondaryDisplay << 8) | _biosDataArea.DisplayCombinationCode);
                     if (_logger.IsEnabled(LogLevel.Debug)) {
                         _logger.LogDebug("{ClassName} INT 10 1A {MethodName} - Get: DCC 0x{Dcc:X2}",
-                            nameof(VgaBios), nameof(GetSetDisplayCombinationCode), State.BL);
+                            nameof(VgaBios), nameof(GetSetDisplayCombinationCode), bx & 0xFF);
                     }
-                    break;
+                    return (BiosConstants.FunctionSupported, bx);
                 }
             case 0x01: {
-                    State.AL = BiosConstants.FunctionSupported;
-                    _biosDataArea.DisplayCombinationCode = State.BL;
+                    _biosDataArea.DisplayCombinationCode = displayCode;
                     if (_logger.IsEnabled(LogLevel.Debug)) {
                         _logger.LogDebug("{ClassName} INT 10 1A {MethodName} - Set: DCC 0x{Dcc:X2}",
-                            nameof(VgaBios), nameof(GetSetDisplayCombinationCode), State.BL);
+                            nameof(VgaBios), nameof(GetSetDisplayCombinationCode), displayCode);
                     }
-                    break;
+                    return (BiosConstants.FunctionSupported, null);
                 }
             default: {
-                    throw new NotSupportedException($"AL=0x{State.AL:X2} is not a valid subFunction for INT 10 1A");
+                    throw new NotSupportedException($"AL=0x{operation:X2} is not a valid subFunction for INT 10 1A");
                 }
         }
     }
 
     /// <inheritdoc />
+    [InterruptService(0x12, Reads = CpuValues.Ah | CpuValues.Al | CpuValues.Bx, Writes = CpuValues.Al | CpuValues.Bx | CpuValues.Cx, Memory = ServiceMemoryEffect.ReadWrite, Io = true)]
     public void VideoSubsystemConfiguration() {
+        (byte al, ushort? cx, ushort bx) = VideoSubsystemConfiguration(State.AL, State.BX);
+        State.AL = al;
+        if (cx is { } cxValue) {
+            State.CX = cxValue;
+        }
+        State.BX = bx;
+    }
+
+    /// <summary>
+    ///     Video subsystem configuration; BL selects the subfunction.
+    ///     Unsupported subfunctions preserve AL and BX and return a null CX.
+    /// </summary>
+    public (byte al, ushort? configuration, ushort bx) VideoSubsystemConfiguration(byte al, ushort bx) {
         if (_logger.IsEnabled(LogLevel.Trace)) {
             _logger.LogTrace("{ClassName} INT 10 12 {MethodName} - Sub function 0x{SubFunction:X2}",
-                nameof(VgaBios), nameof(LoadFontInfo), State.BL);
+                nameof(VgaBios), nameof(LoadFontInfo), (byte)bx);
         }
-        switch ((VideoSubsystemFunction)State.BL) {
+        switch ((VideoSubsystemFunction)(byte)bx) {
             case VideoSubsystemFunction.EgaVgaInformation:
-                EgaVgaInformation();
-                break;
+                (ushort egaCx, ushort egaBx) = EgaVgaInformation();
+                return (al, egaCx, egaBx);
             case VideoSubsystemFunction.SelectScanLines:
-                SelectScanLines();
-                break;
+                return (SelectScanLines(al), null, bx);
             case VideoSubsystemFunction.DefaultPaletteLoading:
-                DefaultPaletteLoading();
-                break;
+                return (DefaultPaletteLoading(al), null, bx);
             case VideoSubsystemFunction.VideoEnableDisable:
-                VideoEnableDisable();
-                break;
+                return (VideoEnableDisable(al), null, bx);
             case VideoSubsystemFunction.SummingToGrayScales:
-                SummingToGrayScales();
-                break;
+                return (SummingToGrayScales(al), null, bx);
             case VideoSubsystemFunction.CursorEmulation:
-                CursorEmulation();
-                break;
+                return (CursorEmulation(al), null, bx);
             case VideoSubsystemFunction.DisplaySwitch:
-                DisplaySwitch();
-                break;
+                return (DisplaySwitch(), null, bx);
             case VideoSubsystemFunction.VideoScreenOnOff:
-                VideoScreenOnOff();
-                break;
+                return (VideoScreenOnOff(), null, bx);
             default:
                 // Do not fail in case the index is not valid, this is the behaviour of the VGA bios and some programs expect this (prince of persia, checkit).
                 if (_logger.IsEnabled(LogLevel.Warning)) {
-                    _logger.LogWarning("BL={BL} is not a valid subFunction for INT 10 12", ConvertUtils.ToHex8(State.BL));
+                    _logger.LogWarning("BL={BL} is not a valid subFunction for INT 10 12", ConvertUtils.ToHex8((byte)bx));
                 }
-                break;
+                return (al, null, bx);
         }
     }
 
     /// <inheritdoc />
+    [InterruptService(0x11, Reads = CpuValues.Ah | CpuValues.Al | CpuValues.Bx | CpuValues.Cx | CpuValues.Dx | CpuValues.Es | CpuValues.Bp, Writes = CpuValues.Cx | CpuValues.Dl | CpuValues.Es | CpuValues.Bp, Memory = ServiceMemoryEffect.ReadWrite, Io = true)]
     public void LoadFontInfo() {
+        (ushort cx, byte dl, ushort bp, ushort es) = LoadFontInfo(State.AL, State.CX, State.DX, State.BX, State.BP, State.ES);
+        State.CX = cx;
+        State.DL = dl;
+        State.BP = bp;
+        State.ES = es;
+    }
+
+    /// <summary>
+    ///     Font handling; <paramref name="al"/> selects the subfunction (load, get info).
+    ///     Subfunctions that produce no outputs return the passed CX, DL, BP and ES unchanged.
+    /// </summary>
+    public (ushort cx, byte dl, ushort bp, ushort es) LoadFontInfo(byte al, ushort cx, ushort dx, ushort bx, ushort bp, ushort es) {
         if (_logger.IsEnabled(LogLevel.Trace)) {
             _logger.LogTrace("{ClassName} INT 10 11 {MethodName} - Sub function 0x{SubFunction:X2}",
-                nameof(VgaBios), nameof(LoadFontInfo), State.AL);
+                nameof(VgaBios), nameof(LoadFontInfo), al);
         }
-        switch (State.AL) {
+        byte bl = (byte)bx;
+        byte bh = (byte)(bx >> 8);
+        byte dl = (byte)dx;
+        switch (al) {
             case 0x00:
-                _vgaFunctions.LoadUserFont(State.ES, State.BP, State.CX, State.DX, State.BL, State.BH);
+                _vgaFunctions.LoadUserFont(es, bp, cx, dx, bl, bh);
                 break;
             case 0x01:
-                _vgaFunctions.LoadFont(Fonts.VgaFont14, 0x100, 0, State.BL, 14);
+                _vgaFunctions.LoadFont(Fonts.VgaFont14, 0x100, 0, bl, 14);
                 break;
             case 0x02:
-                _vgaFunctions.LoadFont(Fonts.VgaFont8, 0x100, 0, State.BL, 8);
+                _vgaFunctions.LoadFont(Fonts.VgaFont8, 0x100, 0, bl, 8);
                 break;
             case 0x03:
-                SetBlockSpecifier(State.BL);
+                SetBlockSpecifier(bl);
                 break;
             case 0x04:
-                _vgaFunctions.LoadFont(Fonts.VgaFont16, 0x100, 0, State.BL, 16);
+                _vgaFunctions.LoadFont(Fonts.VgaFont16, 0x100, 0, bl, 16);
                 break;
             case 0x10:
-                _vgaFunctions.LoadUserFont(State.ES, State.BP, State.CX, State.DX, State.BL, State.BH);
-                _vgaFunctions.SetScanLines(State.BH);
+                _vgaFunctions.LoadUserFont(es, bp, cx, dx, bl, bh);
+                _vgaFunctions.SetScanLines(bh);
                 break;
             case 0x11:
-                _vgaFunctions.LoadFont(Fonts.VgaFont14, 0x100, 0, State.BL, 14);
+                _vgaFunctions.LoadFont(Fonts.VgaFont14, 0x100, 0, bl, 14);
                 _vgaFunctions.SetScanLines(14);
                 break;
             case 0x12:
-                _vgaFunctions.LoadFont(Fonts.VgaFont8, 0x100, 0, State.BL, 8);
+                _vgaFunctions.LoadFont(Fonts.VgaFont8, 0x100, 0, bl, 8);
                 _vgaFunctions.SetScanLines(8);
                 break;
             case 0x14:
-                _vgaFunctions.LoadFont(Fonts.VgaFont16, 0x100, 0, State.BL, 16);
+                _vgaFunctions.LoadFont(Fonts.VgaFont16, 0x100, 0, bl, 16);
                 _vgaFunctions.SetScanLines(16);
                 break;
             case 0x20:
-                _vgaFunctions.LoadUserCharacters8X8(State.ES, State.BP);
+                _vgaFunctions.LoadUserCharacters8X8(es, bp);
                 break;
             case 0x21:
-                _vgaFunctions.LoadUserGraphicsCharacters(State.ES, State.BP, State.CL, State.BL, State.DL);
+                _vgaFunctions.LoadUserGraphicsCharacters(es, bp, (byte)cx, bl, (byte)dx);
                 break;
             case 0x22:
-                _vgaFunctions.LoadRom8X14Font(State.BL, State.DL);
+                _vgaFunctions.LoadRom8X14Font(bl, (byte)dx);
                 break;
             case 0x23:
-                _vgaFunctions.LoadRom8X8Font(State.BL, State.DL);
+                _vgaFunctions.LoadRom8X8Font(bl, (byte)dx);
                 break;
             case 0x24:
-                _vgaFunctions.LoadGraphicsRom8X16Font(State.BL, State.DL);
+                _vgaFunctions.LoadGraphicsRom8X16Font(bl, (byte)dx);
                 break;
             case 0x30:
-                SegmentedAddress address = _vgaFunctions.GetFontAddress(State.BH);
-                State.ES = address.Segment;
-                State.BP = address.Offset;
-                State.CX = (ushort)(_biosDataArea.CharacterHeight & 0xFF);
-                State.DL = _biosDataArea.ScreenRows;
+                SegmentedAddress address = _vgaFunctions.GetFontAddress(bh);
+                es = address.Segment;
+                bp = address.Offset;
+                cx = (ushort)(_biosDataArea.CharacterHeight & 0xFF);
+                dl = _biosDataArea.ScreenRows;
                 break;
 
             default:
-                throw new NotSupportedException($"AL=0x{State.AL:X2} is not a valid subFunction for INT 10 11");
+                throw new NotSupportedException($"AL=0x{al:X2} is not a valid subFunction for INT 10 11");
         }
+        return (cx, dl, bp, es);
     }
 
     /// <inheritdoc />
+    [InterruptService(0x10, Reads = CpuValues.Ah | CpuValues.Al | CpuValues.Bx | CpuValues.Cx | CpuValues.Dx | CpuValues.Es, Writes = CpuValues.Bx | CpuValues.Cx | CpuValues.Dh, Memory = ServiceMemoryEffect.ReadWrite, Io = true)]
     public void SetPaletteRegisters() {
+        (ushort cx, byte dh, ushort bx) = SetPaletteRegisters(State.AL, State.CX, State.DX, State.BX, State.ES);
+        State.CX = cx;
+        State.DH = dh;
+        State.BX = bx;
+    }
+
+    /// <summary>
+    ///     Palette register operations; <paramref name="al"/> selects the subfunction.
+    ///     Subfunctions that produce no outputs return the passed CX, DH and BX unchanged.
+    /// </summary>
+    public (ushort cx, byte dh, ushort bx) SetPaletteRegisters(byte al, ushort cx, ushort dx, ushort bx, ushort es) {
         if (_logger.IsEnabled(LogLevel.Debug)) {
             _logger.LogDebug("{ClassName} INT 10 10 {MethodName} - Sub function 0x{SubFunction:X2}",
-                nameof(VgaBios), nameof(SetPaletteRegisters), State.AL);
+                nameof(VgaBios), nameof(SetPaletteRegisters), al);
         }
-        switch (State.AL) {
+        byte bl = (byte)bx;
+        byte bh = (byte)(bx >> 8);
+        byte dh = (byte)(dx >> 8);
+        switch (al) {
             case 0x00:
-                _vgaFunctions.SetEgaPaletteRegister(State.BL, State.BH);
+                _vgaFunctions.SetEgaPaletteRegister(bl, bh);
                 break;
             case 0x01:
-                _vgaFunctions.SetOverscanBorderColor(State.BH);
+                _vgaFunctions.SetOverscanBorderColor(bh);
                 break;
             case 0x02:
-                _vgaFunctions.SetAllPaletteRegisters(State.ES, State.DX);
+                _vgaFunctions.SetAllPaletteRegisters(es, dx);
                 break;
             case 0x03:
-                _vgaFunctions.ToggleIntensity((State.BL & BiosConstants.Bit0Mask) != 0);
+                _vgaFunctions.ToggleIntensity((bl & BiosConstants.Bit0Mask) != 0);
                 break;
             case 0x07:
-                if (State.BL > BiosConstants.MaxPaletteRegister) {
-                    return;
+                if (bl > BiosConstants.MaxPaletteRegister) {
+                    return (cx, dh, bx);
                 }
-                State.BH = _vgaFunctions.ReadPaletteRegister(State.BL);
+                bh = _vgaFunctions.ReadPaletteRegister(bl);
                 break;
             case 0x08:
-                State.BH = _vgaFunctions.GetOverscanBorderColor();
+                bh = _vgaFunctions.GetOverscanBorderColor();
                 break;
             case 0x09:
-                _vgaFunctions.GetAllPaletteRegisters(State.ES, State.DX);
+                _vgaFunctions.GetAllPaletteRegisters(es, dx);
                 break;
             case 0x10:
-                _vgaFunctions.WriteToDac(State.BL, State.DH, State.CH, State.CL);
+                _vgaFunctions.WriteToDac(bl, dh, (byte)(cx >> 8), (byte)cx);
                 break;
             case 0x12:
-                _vgaFunctions.WriteToDac(State.ES, State.DX, State.BL, State.CX);
+                _vgaFunctions.WriteToDac(es, dx, bl, cx);
                 if (_logger.IsEnabled(LogLevel.Debug)) {
                     _logger.LogDebug("{ClassName} INT 10 10 {MethodName} - set block of DAC color registers. {Amount} colors starting at register {StartRegister}, source address: {Segment:X4}:{Offset:X4}",
-                        nameof(VgaBios), nameof(SetPaletteRegisters), State.BL, State.CX, State.ES, State.DX);
+                        nameof(VgaBios), nameof(SetPaletteRegisters), bl, cx, es, dx);
                 }
                 break;
             case 0x13:
                 if (_logger.IsEnabled(LogLevel.Debug)) {
                     _logger.LogDebug("{ClassName} INT 10 10 {MethodName} - Select color page, mode '{Mode}', value 0x{Value:X2} ",
-                        nameof(VgaBios), nameof(SetPaletteRegisters), State.BL == 0 ? "set Mode Control register bit 7" : "set color select register", State.BH);
+                        nameof(VgaBios), nameof(SetPaletteRegisters), bl == 0 ? "set Mode Control register bit 7" : "set color select register", bh);
                 }
-                if (State.BL == 0) {
-                    _vgaFunctions.SetP5P4Select((State.BH & BiosConstants.Bit0Mask) != 0);
+                if (bl == 0) {
+                    _vgaFunctions.SetP5P4Select((bh & BiosConstants.Bit0Mask) != 0);
                 } else {
-                    _vgaFunctions.SetColorSelectRegister(State.BH);
+                    _vgaFunctions.SetColorSelectRegister(bh);
                 }
                 break;
             case 0x15:
-                byte[] rgb = _vgaFunctions.ReadFromDac((byte)State.BX, 1);
-                State.DH = rgb[0];
-                State.CH = rgb[1];
-                State.CL = rgb[2];
+                byte[] rgb = _vgaFunctions.ReadFromDac((byte)bx, 1);
+                dh = rgb[0];
+                cx = (ushort)((rgb[1] << 8) | rgb[2]);
                 break;
             case 0x17:
-                _vgaFunctions.ReadFromDac(State.ES, State.DX, (byte)State.BX, State.CX);
+                _vgaFunctions.ReadFromDac(es, dx, (byte)bx, cx);
                 break;
             case 0x18:
-                _vgaFunctions.WriteToPixelMask(State.BL);
+                _vgaFunctions.WriteToPixelMask(bl);
                 break;
             case 0x19:
-                State.BL = _vgaFunctions.ReadPixelMask();
+                bl = _vgaFunctions.ReadPixelMask();
                 break;
             case 0x1A:
-                State.BX = _vgaFunctions.ReadColorPageState();
+                ushort colorPageState = _vgaFunctions.ReadColorPageState();
+                bh = (byte)(colorPageState >> 8);
+                bl = (byte)colorPageState;
                 break;
             case 0x1B:
-                _vgaFunctions.PerformGrayScaleSumming(State.BL, State.CX);
+                _vgaFunctions.PerformGrayScaleSumming(bl, cx);
                 break;
             default:
-                throw new NotSupportedException($"0x{State.AL:X2} is not a valid palette register subFunction");
+                throw new NotSupportedException($"0x{al:X2} is not a valid palette register subFunction");
         }
+        return (cx, dh, (ushort)((bh << 8) | bl));
     }
 
     /// <inheritdoc />
+    [InterruptService(0xF1, Reads = CpuValues.Ah | CpuValues.Bl | CpuValues.Bh | CpuValues.Dx, Memory = ServiceMemoryEffect.None, Io = true)]
+    public void EgaRilWriteRegister() {
+        _vgaFunctions.EgaRilWriteRegister(State.BL, State.BH, State.DX);
+    }
+
+    /// <inheritdoc />
+    [InterruptService(0x0F, Reads = CpuValues.Ah, Writes = CpuValues.Ax | CpuValues.Bh, Memory = ServiceMemoryEffect.Read)]
     public void GetVideoState() {
-        State.BH = _biosDataArea.CurrentVideoPage;
-        State.AL = (byte)(_biosDataArea.VideoMode | _biosDataArea.VideoCtl & BiosConstants.VideoControlBitMask);
-        State.AH = (byte)_biosDataArea.ScreenColumns;
+        (ushort ax, byte bh) = ReadVideoState();
+        State.AX = ax;
+        State.BH = bh;
+    }
+
+    /// <summary>
+    ///     Returns the video mode in AL, the column count in AH and the active page in BH.
+    /// </summary>
+    public (ushort modeAndColumns, byte activePage) ReadVideoState() {
+        byte bh = _biosDataArea.CurrentVideoPage;
+        byte al = (byte)(_biosDataArea.VideoMode | _biosDataArea.VideoCtl & BiosConstants.VideoControlBitMask);
+        byte ah = (byte)_biosDataArea.ScreenColumns;
         if (_logger.IsEnabled(LogLevel.Debug)) {
             _logger.LogDebug("{ClassName} INT 10 0F {MethodName} - Page {Page}, mode {Mode}, columns {Columns}",
-                nameof(VgaBios), nameof(GetVideoState), State.BH, State.AL, State.AH);
+                nameof(VgaBios), nameof(GetVideoState), bh, al, ah);
         }
+        return ((ushort)((ah << 8) | al), bh);
     }
 
     /// <inheritdoc />
+    [InterruptService(0x0E, Reads = CpuValues.Ah | CpuValues.Al | CpuValues.Bx, Memory = ServiceMemoryEffect.ReadWrite, Io = true,
+        Implementation = nameof(WriteTextInTeletypeMode), Inputs = [CpuValues.Al, CpuValues.Bx])]
     public void WriteTextInTeletypeMode() {
-        CharacterPlusAttribute characterPlusAttribute = new((char)State.AL, State.BL, false);
+        WriteTextInTeletypeMode(State.AL, State.BX);
+    }
+
+    /// <summary>
+    ///     Writes character <paramref name="al"/> in teletype mode, with attribute BL.
+    /// </summary>
+    public void WriteTextInTeletypeMode(byte al, ushort bx) {
+        CharacterPlusAttribute characterPlusAttribute = new((char)al, (byte)bx, false);
         CursorPosition cursorPosition = _vgaFunctions.GetCursorPosition(_biosDataArea.CurrentVideoPage);
         if (_logger.IsEnabled(LogLevel.Debug)) {
             _logger.LogDebug("{ClassName} INT 10 0E {MethodName} - {Character} Attribute 0x{Attribute:X2} at {X},{Y} on page {Page}",
@@ -569,12 +688,21 @@ public class VgaBios : InterruptHandler, IVideoInt10Handler, IVesaBiosExtension 
     }
 
     /// <inheritdoc />
+    [InterruptService(0x0B, Reads = CpuValues.Ah | CpuValues.Bx, Memory = ServiceMemoryEffect.Write, Io = true)]
     public void SetColorPaletteOrBackGroundColor() {
-        if (State.BH == 0x00) {
-            _vgaFunctions.SetBorderColor(State.BL);
+        SetColorPaletteOrBackGroundColor(State.BX);
+    }
+
+    /// <summary>
+    ///     Sets the border color (BH=0) or the palette (any other BH) to BL.
+    /// </summary>
+    public void SetColorPaletteOrBackGroundColor(ushort bx) {
+        byte bl = (byte)bx;
+        if ((byte)(bx >> 8) == 0x00) {
+            _vgaFunctions.SetBorderColor(bl);
             if (_logger.IsEnabled(LogLevel.Debug)) {
                 _logger.LogDebug("{ClassName} INT 10 0B {MethodName} - Set border color {Color}",
-                    nameof(VgaBios), nameof(SetColorPaletteOrBackGroundColor), State.BL);
+                    nameof(VgaBios), nameof(SetColorPaletteOrBackGroundColor), bl);
             }
         } else {
             // Most interrupt manuals say that BH can only be 0 and 1. De facto, any nonzero
@@ -582,20 +710,28 @@ public class VgaBios : InterruptHandler, IVideoInt10Handler, IVesaBiosExtension 
             // BIOS:
             // https://github.com/gawlas/IBM-PC-BIOS/blob/master/IBM%20PC/PCBIOSV3.ASM#L3814
 
-            _vgaFunctions.SetPalette(State.BL);
+            _vgaFunctions.SetPalette(bl);
             if (_logger.IsEnabled(LogLevel.Debug)) {
                 _logger.LogDebug("{ClassName} INT 10 0B {MethodName} - Set palette id {PaletteId}",
-                    nameof(VgaBios), nameof(SetColorPaletteOrBackGroundColor), State.BL);
+                    nameof(VgaBios), nameof(SetColorPaletteOrBackGroundColor), bl);
             }
         }
     }
 
     /// <inheritdoc />
+    [InterruptService(0x0A, Reads = CpuValues.Ah | CpuValues.Al | CpuValues.Bx | CpuValues.Cx, Memory = ServiceMemoryEffect.ReadWrite, Io = true)]
     public void WriteCharacterAtCursor() {
-        CharacterPlusAttribute characterPlusAttribute = new((char)State.AL, State.BL, false);
-        byte currentVideoPage = State.BH;
+        WriteCharacterAtCursor(State.AL, State.CX, State.BX);
+    }
+
+    /// <summary>
+    ///     Writes character <paramref name="al"/>, CX times, at the cursor of page BH.
+    /// </summary>
+    public void WriteCharacterAtCursor(byte al, ushort cx, ushort bx) {
+        CharacterPlusAttribute characterPlusAttribute = new((char)al, (byte)bx, false);
+        byte currentVideoPage = (byte)(bx >> 8);
         CursorPosition cursorPosition = _vgaFunctions.GetCursorPosition(currentVideoPage);
-        int count = State.CX;
+        int count = cx;
         if (_logger.IsEnabled(LogLevel.Debug)) {
             _logger.LogDebug("{ClassName} INT 10 0A {MethodName} - {Count} times '{Character}' Attribute 0x{Attribute:X2} at {X},{Y} on page {Page}",
                 nameof(VgaBios), nameof(WriteCharacterAtCursor), count, characterPlusAttribute.Character, characterPlusAttribute.Attribute, cursorPosition.X, cursorPosition.Y, cursorPosition.Page);
@@ -605,11 +741,20 @@ public class VgaBios : InterruptHandler, IVideoInt10Handler, IVesaBiosExtension 
     }
 
     /// <inheritdoc />
+    [InterruptService(0x09, Reads = CpuValues.Ah | CpuValues.Al | CpuValues.Bx | CpuValues.Cx, Memory = ServiceMemoryEffect.ReadWrite, Io = true,
+        Implementation = nameof(WriteCharacterAndAttributeAtCursor), Inputs = [CpuValues.Al, CpuValues.Cx, CpuValues.Bx])]
     public void WriteCharacterAndAttributeAtCursor() {
-        CharacterPlusAttribute characterPlusAttribute = new((char)State.AL, State.BL, true);
-        byte currentVideoPage = State.BH;
+        WriteCharacterAndAttributeAtCursor(State.AL, State.CX, State.BX);
+    }
+
+    /// <summary>
+    ///     Writes character <paramref name="al"/> with attribute BL, CX times, at the cursor of page BH.
+    /// </summary>
+    public void WriteCharacterAndAttributeAtCursor(byte al, ushort cx, ushort bx) {
+        CharacterPlusAttribute characterPlusAttribute = new((char)al, (byte)bx, true);
+        byte currentVideoPage = (byte)(bx >> 8);
         CursorPosition cursorPosition = _vgaFunctions.GetCursorPosition(currentVideoPage);
-        int count = State.CX;
+        int count = cx;
         if (_logger.IsEnabled(LogLevel.Debug)) {
             _logger.LogDebug("{ClassName} INT 10 09 {MethodName} - {Count} times '{Character}' Attribute 0x{Attribute:X2} at {X},{Y} on page {Page}",
                 nameof(VgaBios), nameof(WriteCharacterAndAttributeAtCursor), count, characterPlusAttribute.Character, characterPlusAttribute.Attribute, cursorPosition.X, cursorPosition.Y, cursorPosition.Page);
@@ -618,62 +763,112 @@ public class VgaBios : InterruptHandler, IVideoInt10Handler, IVesaBiosExtension 
     }
 
     /// <inheritdoc />
+    [InterruptService(0x08, Reads = CpuValues.Ah | CpuValues.Bx, Writes = CpuValues.Ax, Memory = ServiceMemoryEffect.Read)]
     public void ReadCharacterAndAttributeAtCursor() {
-        CursorPosition cursorPosition = _vgaFunctions.GetCursorPosition(State.BH);
+        State.AX = ReadCharacterAndAttributeAtCursor(State.BX);
+    }
+
+    /// <summary>
+    ///     Returns the character in AL and attribute in AH at the cursor of page BH.
+    /// </summary>
+    public ushort ReadCharacterAndAttributeAtCursor(ushort bx) {
+        CursorPosition cursorPosition = _vgaFunctions.GetCursorPosition((byte)(bx >> 8));
         CharacterPlusAttribute characterPlusAttribute = _vgaFunctions.ReadChar(cursorPosition);
-        State.AL = (byte)characterPlusAttribute.Character;
-        State.AH = characterPlusAttribute.Attribute;
         if (_logger.IsEnabled(LogLevel.Debug)) {
             _logger.LogDebug("{ClassName} INT 10 08 {MethodName} - Character '{Character}' Attribute 0x{Attribute:X2} at {X},{Y} on page {Page}",
                 nameof(VgaBios), nameof(ReadCharacterAndAttributeAtCursor), characterPlusAttribute.Character, characterPlusAttribute.Attribute, cursorPosition.X, cursorPosition.Y, cursorPosition.Page);
         }
+        return (ushort)((characterPlusAttribute.Attribute << 8) | (byte)characterPlusAttribute.Character);
     }
 
     /// <inheritdoc />
+    [InterruptService(0x07, Reads = CpuValues.Ah | CpuValues.Al | CpuValues.Bx | CpuValues.Cx | CpuValues.Dx, Memory = ServiceMemoryEffect.ReadWrite, Io = true)]
     public void ScrollPageDown() {
-        _vgaFunctions.VerifyScroll(-1, State.CL, State.CH, State.DL, State.DH, State.AL, State.BH);
+        ScrollPageDown(State.AL, State.CX, State.DX, State.BX);
+    }
+
+    /// <summary>
+    ///     Scrolls down the window at CX..DX by AL lines, filling with attribute BH.
+    /// </summary>
+    public void ScrollPageDown(byte al, ushort cx, ushort dx, ushort bx) {
+        _vgaFunctions.VerifyScroll(-1, (byte)cx, (byte)(cx >> 8), (byte)dx, (byte)(dx >> 8), al, (byte)(bx >> 8));
         if (_logger.IsEnabled(LogLevel.Debug)) {
             _logger.LogDebug("{ClassName} INT 10 07 {MethodName} - from {X},{Y} to {X2},{Y2}, {Lines} lines, attribute {Attribute}",
-                nameof(VgaBios), nameof(ScrollPageDown), State.CL, State.CH, State.DL, State.DH, State.AL, State.BH);
+                nameof(VgaBios), nameof(ScrollPageDown), (byte)cx, (byte)(cx >> 8), (byte)dx, (byte)(dx >> 8), al, (byte)(bx >> 8));
         }
     }
 
     /// <inheritdoc />
+    [InterruptService(0x06, Reads = CpuValues.Ah | CpuValues.Al | CpuValues.Bx | CpuValues.Cx | CpuValues.Dx, Memory = ServiceMemoryEffect.ReadWrite, Io = true,
+        Implementation = nameof(ScrollPageUp), Inputs = [CpuValues.Al, CpuValues.Cx, CpuValues.Dx, CpuValues.Bx])]
     public void ScrollPageUp() {
-        _vgaFunctions.VerifyScroll(1, State.CL, State.CH, State.DL, State.DH, State.AL, State.BH);
+        ScrollPageUp(State.AL, State.CX, State.DX, State.BX);
+    }
+
+    /// <summary>
+    ///     Scrolls up the window at CX..DX by AL lines, filling with attribute BH.
+    /// </summary>
+    public void ScrollPageUp(byte al, ushort cx, ushort dx, ushort bx) {
+        _vgaFunctions.VerifyScroll(1, (byte)cx, (byte)(cx >> 8), (byte)dx, (byte)(dx >> 8), al, (byte)(bx >> 8));
         if (_logger.IsEnabled(LogLevel.Debug)) {
             _logger.LogDebug("{ClassName} INT 10 06 {MethodName} - from {X},{Y} to {X2},{Y2}, {Lines} lines, attribute {Attribute}",
-                nameof(VgaBios), nameof(ScrollPageUp), State.CL, State.CH, State.DL, State.DH, State.AL, State.BH);
+                nameof(VgaBios), nameof(ScrollPageUp), (byte)cx, (byte)(cx >> 8), (byte)dx, (byte)(dx >> 8), al, (byte)(bx >> 8));
         }
     }
 
     /// <inheritdoc />
+    [InterruptService(0x05, Reads = CpuValues.Ah | CpuValues.Al, Memory = ServiceMemoryEffect.ReadWrite, Io = true)]
     public void SelectActiveDisplayPage() {
-        byte page = State.AL;
-        int address = _vgaFunctions.SetActivePage(page);
+        SelectActiveDisplayPage(State.AL);
+    }
+
+    /// <summary>
+    ///     Selects the active display page.
+    /// </summary>
+    public void SelectActiveDisplayPage(byte al) {
+        int address = _vgaFunctions.SetActivePage(al);
 
         if (_logger.IsEnabled(LogLevel.Debug)) {
             _logger.LogDebug("{ClassName} INT 10 05 {MethodName} - page {Page}, address {Address:X4}",
-                nameof(VgaBios), nameof(SelectActiveDisplayPage), page, address);
+                nameof(VgaBios), nameof(SelectActiveDisplayPage), al, address);
         }
     }
 
     /// <inheritdoc />
+    [InterruptService(0x03, Reads = CpuValues.Ah | CpuValues.Bx, Writes = CpuValues.Cx | CpuValues.Dx, Memory = ServiceMemoryEffect.Read)]
     public void GetCursorPosition() {
-        byte page = State.BH;
+        (ushort cx, ushort dx) = GetCursorPosition(State.BX);
+        State.CX = cx;
+        State.DX = dx;
+    }
+
+    /// <summary>
+    ///     Returns the cursor position of page BH in DX and its shape in CX.
+    /// </summary>
+    public (ushort cursorShape, ushort position) GetCursorPosition(ushort bx) {
+        byte page = (byte)(bx >> 8);
         CursorPosition cursorPosition = _vgaFunctions.GetCursorPosition(page);
-        State.CX = _biosDataArea.CursorType;
-        State.DL = (byte)cursorPosition.X;
-        State.DH = (byte)cursorPosition.Y;
+        ushort cx = _biosDataArea.CursorType;
+        ushort dx = (ushort)(((byte)cursorPosition.Y << 8) | (byte)cursorPosition.X);
         if (_logger.IsEnabled(LogLevel.Debug)) {
             _logger.LogDebug("{ClassName} INT 10 03 {MethodName} - cursor position {X},{Y} on page {Page} type {Type}",
-                nameof(VgaBios), nameof(GetCursorPosition), cursorPosition.X, cursorPosition.Y, cursorPosition.Page, State.CX);
+                nameof(VgaBios), nameof(GetCursorPosition), cursorPosition.X, cursorPosition.Y, cursorPosition.Page, cx);
         }
+        return (cx, dx);
     }
 
     /// <inheritdoc />
+    [InterruptService(0x02, Reads = CpuValues.Ah | CpuValues.Bx | CpuValues.Dx, Memory = ServiceMemoryEffect.ReadWrite, Io = true,
+        Implementation = nameof(SetCursorPosition), Inputs = [CpuValues.Dx, CpuValues.Bx])]
     public void SetCursorPosition() {
-        CursorPosition cursorPosition = new(State.DL, State.DH, State.BH);
+        SetCursorPosition(State.DX, State.BX);
+    }
+
+    /// <summary>
+    ///     Sets the cursor position on page BH to the row and column in DH and DL.
+    /// </summary>
+    public void SetCursorPosition(ushort dx, ushort bx) {
+        CursorPosition cursorPosition = new((byte)dx, (byte)(dx >> 8), (byte)(bx >> 8));
         _vgaFunctions.SetCursorPosition(cursorPosition);
         if (_logger.IsEnabled(LogLevel.Debug)) {
             _logger.LogDebug("{ClassName} INT 10 02 {MethodName} - cursor position {X},{Y} on page {Page}",
@@ -682,47 +877,81 @@ public class VgaBios : InterruptHandler, IVideoInt10Handler, IVesaBiosExtension 
     }
 
     /// <inheritdoc />
+    [InterruptService(0x01, Reads = CpuValues.Ah | CpuValues.Cx, Memory = ServiceMemoryEffect.ReadWrite, Io = true)]
     public void SetCursorType() {
-        _vgaFunctions.SetCursorShape(State.CX);
+        SetCursorType(State.CX);
+    }
+
+    /// <summary>
+    ///     Sets the text-mode cursor shape.
+    /// </summary>
+    public void SetCursorType(ushort cx) {
+        _vgaFunctions.SetCursorShape(cx);
         if (_logger.IsEnabled(LogLevel.Debug)) {
             _logger.LogDebug("{ClassName} INT 10 01 {MethodName} - CX: {CX}",
-                nameof(VgaBios), nameof(SetCursorType), State.CX);
+                nameof(VgaBios), nameof(SetCursorType), cx);
         }
     }
 
     /// <inheritdoc />
+    [InterruptService(0x0D, Reads = CpuValues.Ah | CpuValues.Cx | CpuValues.Dx, Writes = CpuValues.Al, Memory = ServiceMemoryEffect.Read, Io = true)]
     public void ReadDot() {
-        State.AL = _vgaFunctions.ReadPixel(State.CX, State.DX);
+        State.AL = ReadDot(State.CX, State.DX);
+    }
+
+    /// <summary>
+    ///     Returns the pixel color at CX,DX.
+    /// </summary>
+    public byte ReadDot(ushort cx, ushort dx) {
+        byte pixel = _vgaFunctions.ReadPixel(cx, dx);
         if (_logger.IsEnabled(LogLevel.Debug)) {
             _logger.LogDebug("{ClassName} INT 10 0D {MethodName} - pixel at {X},{Y} = 0x{Pixel:X2}",
-                nameof(VgaBios), nameof(ReadDot), State.CX, State.DX, State.AL);
+                nameof(VgaBios), nameof(ReadDot), cx, dx, pixel);
         }
+        return pixel;
     }
 
     /// <inheritdoc />
+    [InterruptService(0x0C, Reads = CpuValues.Ah | CpuValues.Al | CpuValues.Cx | CpuValues.Dx, Memory = ServiceMemoryEffect.ReadWrite, Io = true)]
     public void WriteDot() {
-        _vgaFunctions.WritePixel(State.AL, State.CX, State.DX);
+        WriteDot(State.AL, State.CX, State.DX);
+    }
+
+    /// <summary>
+    ///     Writes a pixel of color <paramref name="al"/> at CX,DX.
+    /// </summary>
+    public void WriteDot(byte al, ushort cx, ushort dx) {
+        _vgaFunctions.WritePixel(al, cx, dx);
         if (_logger.IsEnabled(LogLevel.Debug)) {
             _logger.LogDebug("{ClassName} INT 10 0C {MethodName} - write {Pixel} at {X},{Y}",
-                nameof(VgaBios), nameof(WriteDot), State.AL, State.CX, State.DX);
+                nameof(VgaBios), nameof(WriteDot), al, cx, dx);
         }
     }
 
     /// <inheritdoc />
+    [InterruptService(0x00, Reads = CpuValues.Ah | CpuValues.Al, Writes = CpuValues.Al, Memory = ServiceMemoryEffect.ReadWrite, Io = true,
+        Implementation = nameof(SetVideoMode), Inputs = [CpuValues.Al])]
     public void SetVideoMode() {
-        int modeId = State.AL & BiosConstants.VideoModeMask;
+        State.AL = SetVideoMode(State.AL);
+    }
+
+    /// <summary>
+    ///     Sets the video mode to <paramref name="al"/> and returns the AL result.
+    /// </summary>
+    public byte SetVideoMode(byte al) {
+        int modeId = al & BiosConstants.VideoModeMask;
         ModeFlags flags = ModeFlags.Legacy | (ModeFlags)_biosDataArea.ModesetCtl & (ModeFlags.NoPalette | ModeFlags.GraySum);
-        if ((State.AL & BiosConstants.DontClearMemoryFlag) != 0) {
+        if ((al & BiosConstants.DontClearMemoryFlag) != 0) {
             flags |= ModeFlags.NoClearMem;
         }
 
         // Set AL
         if (modeId > 7) {
-            State.AL = BiosConstants.ModeAbove7Return;
+            al = BiosConstants.ModeAbove7Return;
         } else if (modeId == 6) {
-            State.AL = BiosConstants.Mode6Return;
+            al = BiosConstants.Mode6Return;
         } else {
-            State.AL = BiosConstants.ModeBelow7Return;
+            al = BiosConstants.ModeBelow7Return;
         }
         if (_logger.IsEnabled(LogLevel.Debug)) {
             _logger.LogDebug("{ClassName} INT 10 00 {MethodName} - mode {ModeId:X2}, {Flags}",
@@ -732,6 +961,7 @@ public class VgaBios : InterruptHandler, IVideoInt10Handler, IVesaBiosExtension 
         if (_logger.IsEnabled(LogLevel.Debug)) {
             _logger.LogDebug("VGA BIOS mode set complete");
         }
+        return al;
     }
 
     /// <summary>
@@ -774,12 +1004,24 @@ public class VgaBios : InterruptHandler, IVideoInt10Handler, IVesaBiosExtension 
     }
 
     /// <inheritdoc />
+    [InterruptService(0x04, Reads = CpuValues.Ah, Writes = CpuValues.Ax | CpuValues.Bx | CpuValues.Cx | CpuValues.Dx, Memory = ServiceMemoryEffect.None)]
     public void ReadLightPenPosition() {
+        (ushort ax, ushort cx, ushort dx, ushort bx) = GetLightPenPosition();
+        State.AX = ax;
+        State.BX = bx;
+        State.CX = cx;
+        State.DX = dx;
+    }
+
+    /// <summary>
+    ///     Reads the light pen position; always reports no light pen.
+    /// </summary>
+    public (ushort ax, ushort cx, ushort dx, ushort bx) GetLightPenPosition() {
         if (_logger.IsEnabled(LogLevel.Debug)) {
             _logger.LogDebug("{ClassName} INT 10 04 {MethodName} - Read Light Pen Position, returning 0",
                 nameof(VgaBios), nameof(ReadLightPenPosition));
         }
-        State.AX = State.BX = State.CX = State.DX = 0;
+        return (0, 0, 0, 0);
     }
 
     private void InitializeBiosArea() {
@@ -792,145 +1034,136 @@ public class VgaBios : InterruptHandler, IVideoInt10Handler, IVesaBiosExtension 
         _biosDataArea.DisplayCombinationCode = BiosConstants.DefaultDisplayCombinationCode;
     }
 
-    private void VideoScreenOnOff() {
+    private byte VideoScreenOnOff() {
         if (_logger.IsEnabled(LogLevel.Debug)) {
             _logger.LogDebug("{ClassName} INT 10 12 36 {MethodName} - Ignored",
                 nameof(VgaBios), nameof(VideoScreenOnOff));
         }
-        State.AL = BiosConstants.SubfunctionSuccess;
+        return BiosConstants.SubfunctionSuccess;
     }
 
-    private void DisplaySwitch() {
+    private byte DisplaySwitch() {
         if (_logger.IsEnabled(LogLevel.Debug)) {
             _logger.LogDebug("{ClassName} INT 10 12 35 {MethodName} - Ignored",
                 nameof(VgaBios), nameof(DisplaySwitch));
         }
-        State.AL = BiosConstants.SubfunctionSuccess;
+        return BiosConstants.SubfunctionSuccess;
     }
 
-    private void CursorEmulation() {
-        bool enabled = (State.AL & BiosConstants.UpdateCursorPositionFlag) == 0;
+    private byte CursorEmulation(byte al) {
+        bool enabled = (al & BiosConstants.UpdateCursorPositionFlag) == 0;
         _vgaFunctions.CursorEmulation(enabled);
         if (_logger.IsEnabled(LogLevel.Debug)) {
             _logger.LogDebug("{ClassName} INT 10 12 34 {MethodName} - {Result}",
                 nameof(VgaBios), nameof(CursorEmulation), enabled ? "Enabled" : "Disabled");
         }
-        State.AL = BiosConstants.SubfunctionSuccess;
+        return BiosConstants.SubfunctionSuccess;
     }
 
-    private void SummingToGrayScales() {
-        bool enabled = (State.AL & BiosConstants.UpdateCursorPositionFlag) == 0;
+    private byte SummingToGrayScales(byte al) {
+        bool enabled = (al & BiosConstants.UpdateCursorPositionFlag) == 0;
         _vgaFunctions.SummingToGrayScales(enabled);
         if (_logger.IsEnabled(LogLevel.Debug)) {
             _logger.LogDebug("{ClassName} INT 10 12 33 {MethodName} - {Result}",
                 nameof(VgaBios), nameof(SummingToGrayScales), enabled ? "Enabled" : "Disabled");
         }
-        State.AL = BiosConstants.SubfunctionSuccess;
+        return BiosConstants.SubfunctionSuccess;
     }
 
-    private void VideoEnableDisable() {
-        _vgaFunctions.EnableVideoAddressing((State.AL & BiosConstants.UpdateCursorPositionFlag) == 0);
+    private byte VideoEnableDisable(byte al) {
+        _vgaFunctions.EnableVideoAddressing((al & BiosConstants.UpdateCursorPositionFlag) == 0);
         if (_logger.IsEnabled(LogLevel.Debug)) {
             _logger.LogDebug("{ClassName} INT 10 12 32 {MethodName} - {Result}",
-                nameof(VgaBios), nameof(VideoEnableDisable), (State.AL & BiosConstants.UpdateCursorPositionFlag) == 0 ? "Enabled" : "Disabled");
+                nameof(VgaBios), nameof(VideoEnableDisable), (al & BiosConstants.UpdateCursorPositionFlag) == 0 ? "Enabled" : "Disabled");
         }
-        State.AL = BiosConstants.SubfunctionSuccess;
+        return BiosConstants.SubfunctionSuccess;
     }
 
-    private void DefaultPaletteLoading() {
-        _vgaFunctions.DefaultPaletteLoading((State.AL & BiosConstants.UpdateCursorPositionFlag) != 0);
+    private byte DefaultPaletteLoading(byte al) {
+        _vgaFunctions.DefaultPaletteLoading((al & BiosConstants.UpdateCursorPositionFlag) != 0);
         if (_logger.IsEnabled(LogLevel.Debug)) {
             _logger.LogDebug("{ClassName} INT 10 12 31 {MethodName} - 0x{Al:X2}",
-                nameof(VgaBios), nameof(DefaultPaletteLoading), State.AL);
+                nameof(VgaBios), nameof(DefaultPaletteLoading), al);
         }
-        State.AL = BiosConstants.SubfunctionSuccess;
+        return BiosConstants.SubfunctionSuccess;
     }
 
-    private void SelectScanLines() {
-        int lines = State.AL switch {
+    private byte SelectScanLines(byte al) {
+        int lines = al switch {
             0x00 => BiosConstants.ScanLines200,
             0x01 => BiosConstants.ScanLines350,
             0x02 => BiosConstants.ScanLines400,
-            _ => throw new NotSupportedException($"AL=0x{State.AL:X2} is not a valid subFunction for INT 10 12 30")
+            _ => throw new NotSupportedException($"AL=0x{al:X2} is not a valid subFunction for INT 10 12 30")
         };
         _vgaFunctions.SelectScanLines(lines);
         if (_logger.IsEnabled(LogLevel.Debug)) {
             _logger.LogDebug("{ClassName} INT 10 12 30 {MethodName} - {Lines} lines",
                 nameof(VgaBios), nameof(SelectScanLines), lines);
         }
-        State.AL = BiosConstants.SubfunctionSuccess;
+        return BiosConstants.SubfunctionSuccess;
     }
 
-    private void EgaVgaInformation() {
-        State.BH = (byte)(_vgaFunctions.GetColorMode() ? BiosConstants.ColorModeMemory : 0x00);
-        State.BL = BiosConstants.Memory256KB;
-        State.CX = _vgaFunctions.GetFeatureSwitches();
+    private (ushort cx, ushort bx) EgaVgaInformation() {
+        byte bh = (byte)(_vgaFunctions.GetColorMode() ? BiosConstants.ColorModeMemory : 0x00);
+        ushort cx = _vgaFunctions.GetFeatureSwitches();
         if (_logger.IsEnabled(LogLevel.Debug)) {
             _logger.LogDebug("{ClassName} INT 10 12 10 {MethodName} - ColorMode 0x{ColorMode:X2}, Memory: 0x{Memory:X2}, FeatureSwitches: 0x{FeatureSwitches:X2}",
-                nameof(VgaBios), nameof(EgaVgaInformation), State.BH, State.BL, State.CX);
+                nameof(VgaBios), nameof(EgaVgaInformation), bh, BiosConstants.Memory256KB, cx);
         }
+        return (cx, (ushort)((bh << 8) | BiosConstants.Memory256KB));
     }
 
     private void SetBlockSpecifier(byte fontBlock) {
         _vgaFunctions.SetFontBlockSpecifier(fontBlock);
     }
 
-    private void FillDispatchTable() {
-        AddAction(0x00, SetVideoMode);
-        AddAction(0x01, SetCursorType);
-        AddAction(0x02, SetCursorPosition);
-        AddAction(0x03, GetCursorPosition);
-        AddAction(0x04, ReadLightPenPosition);
-        AddAction(0x05, SelectActiveDisplayPage);
-        AddAction(0x06, ScrollPageUp);
-        AddAction(0x07, ScrollPageDown);
-        AddAction(0x08, ReadCharacterAndAttributeAtCursor);
-        AddAction(0x09, WriteCharacterAndAttributeAtCursor);
-        AddAction(0x0A, WriteCharacterAtCursor);
-        AddAction(0x0B, SetColorPaletteOrBackGroundColor);
-        AddAction(0x0C, WriteDot);
-        AddAction(0x0D, ReadDot);
-        AddAction(0x0E, WriteTextInTeletypeMode);
-        AddAction(0x0F, GetVideoState);
-        AddAction(0x10, SetPaletteRegisters);
-        AddAction(0x11, LoadFontInfo);
-        AddAction(0x12, VideoSubsystemConfiguration);
-        AddAction(0x13, WriteString);
-        AddAction(0x1A, GetSetDisplayCombinationCode);
-        AddAction(0x1B, () => GetFunctionalityInfo());
-        AddAction(0x4F, VesaFunctions);
+    [InterruptService(0x1B, Name = "GetFunctionalityInfo", Reads = CpuValues.Ah | CpuValues.Bx | CpuValues.Es | CpuValues.Di, Writes = CpuValues.Al, Memory = ServiceMemoryEffect.ReadWrite, Io = true)]
+    private void FunctionalityInfoService() {
+        State.AL = GetFunctionalityInfo(State.BX, State.ES, State.DI).status;
     }
 
     /// <summary>
     /// VESA VBE 1.2 function dispatcher (INT 10h AH=4Fh).
     /// Dispatches to specific VBE functions based on AL subfunction.
     /// </summary>
+    [InterruptService(0x4F, Reads = CpuValues.Ah | CpuValues.Al | CpuValues.Bx | CpuValues.Cx | CpuValues.Dx | CpuValues.Es | CpuValues.Di, Writes = CpuValues.Ax | CpuValues.Dx, Memory = ServiceMemoryEffect.ReadWrite, Io = true)]
     public void VesaFunctions() {
-        byte subfunction = State.AL;
-        switch ((VbeFunction)subfunction) {
+        (State.AX, State.DX) = VesaFunctions(State.AL, State.CX, State.DX, State.BX, State.DI, State.ES);
+    }
+
+    /// <summary>
+    ///     VESA VBE 1.2 function dispatcher: runs the VBE subfunction selected by
+    ///     <paramref name="al"/> and returns the AX status word and DX.
+    /// </summary>
+    public (ushort status, ushort dx) VesaFunctions(byte al, ushort cx, ushort dx, ushort bx, ushort di, ushort es) {
+        switch ((VbeFunction)al) {
             case VbeFunction.GetControllerInfo:
-                VbeGetControllerInfo();
-                break;
+                return (VbeGetControllerInfo(es, di), dx);
             case VbeFunction.GetModeInfo:
-                VbeGetModeInfo();
-                break;
+                return (VbeGetModeInfo(cx, es, di), dx);
             case VbeFunction.SetMode:
-                VbeSetMode();
-                break;
+                return (VbeSetMode(bx), dx);
+            case VbeFunction.WindowControl:
+                return VbeWindowControl(bx, dx);
             default:
                 if (_logger.IsEnabled(LogLevel.Warning)) {
                     _logger.LogWarning("{ClassName} INT 10 4F{Subfunction:X2} - Unsupported VBE function",
-                        nameof(VgaBios), subfunction);
+                        nameof(VgaBios), al);
                 }
-                State.AX = (ushort)VbeStatus.Failed;
-                break;
+                return ((ushort)VbeStatus.Failed, dx);
         }
     }
 
     /// <inheritdoc cref="IVesaBiosExtension.VbeGetControllerInfo"/>
     public void VbeGetControllerInfo() {
-        ushort segment = State.ES;
-        ushort offset = State.DI;
+        State.AX = VbeGetControllerInfo(State.ES, State.DI);
+    }
+
+    /// <summary>
+    ///     Fills the VBE info block at <paramref name="segment"/>:<paramref name="offset"/>
+    ///     and returns the AX status word.
+    /// </summary>
+    public ushort VbeGetControllerInfo(ushort segment, ushort offset) {
         uint address = MemoryUtils.ToPhysicalAddress(segment, offset);
 
         VbeInfoBlock vbeInfo = new VbeInfoBlock(Memory, address);
@@ -953,29 +1186,35 @@ public class VgaBios : InterruptHandler, IVideoInt10Handler, IVesaBiosExtension 
         vbeInfo.VideoModeListOffset = modeListOffset;
         vbeInfo.VideoModeListSegment = modeListSegment;
 
-        // Total Memory in 64KB blocks (256KB = 4 blocks)
-        vbeInfo.TotalMemory = VbeConstants.TotalMemory256KB;
+        vbeInfo.TotalMemory = VbeConstants.TotalMemory;
 
         Memory.SetZeroTerminatedString(oemStringAddress, VbeConstants.OemString);
 
-        Memory.WriteUInt16Segmented(modeListSegment, modeListOffset, VbeConstants.VesaMode800x600x16);
-        Memory.WriteUInt16Segmented(modeListSegment, (ushort)(modeListOffset + 2), VbeConstants.ModeListTerminator);
+        foreach (ushort supportedMode in SupportedVesaModes) {
+            Memory.WriteUInt16Segmented(modeListSegment, modeListOffset, supportedMode);
+            modeListOffset += sizeof(ushort);
+        }
+        Memory.WriteUInt16Segmented(modeListSegment, modeListOffset, VbeConstants.ModeListTerminator);
 
         if (_logger.IsEnabled(LogLevel.Debug)) {
             _logger.LogDebug("{ClassName} INT 10 4F00 VbeGetControllerInfo - Returning VBE 1.2 info at {Segment:X4}:{Offset:X4}, OEM {OemSegment:X4}:{OemOffset:X4}, modes {ModeSegment:X4}:{ModeOffset:X4}",
-                nameof(VgaBios), segment, offset, oemStringSegment, oemStringOffset, modeListSegment, modeListOffset);
+                nameof(VgaBios), segment, offset, oemStringSegment, oemStringOffset, modeListSegment, vbeInfo.VideoModeListOffset);
         }
 
-        State.AX = (ushort)VbeStatus.Success;
+        return (ushort)VbeStatus.Success;
     }
-
 
     /// <inheritdoc cref="IVesaBiosExtension.VbeGetModeInfo"/>
     public void VbeGetModeInfo() {
-        ushort requestedModeNumber = State.CX;
+        State.AX = VbeGetModeInfo(State.CX, State.ES, State.DI);
+    }
+
+    /// <summary>
+    ///     Fills the VBE mode info block at <paramref name="segment"/>:<paramref name="offset"/>
+    ///     for the requested mode and returns the AX status word.
+    /// </summary>
+    public ushort VbeGetModeInfo(ushort requestedModeNumber, ushort segment, ushort offset) {
         ushort modeNumber = (ushort)(requestedModeNumber & (ushort)VbeModeFlags.ModeNumberMask);
-        ushort segment = State.ES;
-        ushort offset = State.DI;
         uint address = MemoryUtils.ToPhysicalAddress(segment, offset);
 
         // Get mode parameters based on VESA base mode number (without high flag bits)
@@ -986,8 +1225,7 @@ public class VgaBios : InterruptHandler, IVideoInt10Handler, IVesaBiosExtension 
                 _logger.LogWarning("{ClassName} INT 10 4F01 VbeGetModeInfo - Unsupported mode 0x{Mode:X4}",
                     nameof(VgaBios), requestedModeNumber);
             }
-            State.AX = (ushort)VbeStatus.Failed;
-            return;
+            return (ushort)VbeStatus.Failed;
         }
 
         VbeModeInfoBlock modeInfo = new VbeModeInfoBlock(Memory, address);
@@ -1003,8 +1241,8 @@ public class VgaBios : InterruptHandler, IVideoInt10Handler, IVesaBiosExtension 
         modeInfo.WindowSize = VbeModeInfoConstants.WindowSize64KB;
         modeInfo.WindowASegment = VbeModeInfoConstants.WindowASegmentAddress;
         modeInfo.WindowBSegment = VbeModeInfoConstants.WindowBSegmentAddress;
-        modeInfo.WindowFunctionOffset = 0;
-        modeInfo.WindowFunctionSegment = 0;
+        modeInfo.WindowFunctionOffset = VgaRom.WindowFunctionOffset;
+        modeInfo.WindowFunctionSegment = VgaRom.Segment;
 
         // Calculate bytes per scan line
         ushort bytesPerLine;
@@ -1072,12 +1310,18 @@ public class VgaBios : InterruptHandler, IVideoInt10Handler, IVesaBiosExtension 
         }
 
         // Return success
-        State.AX = (ushort)VbeStatus.Success;
+        return (ushort)VbeStatus.Success;
     }
 
     /// <inheritdoc cref="IVesaBiosExtension.VbeSetMode"/>
     public void VbeSetMode() {
-        ushort modeNumber = State.BX;
+        State.AX = VbeSetMode(State.BX);
+    }
+
+    /// <summary>
+    ///     Sets the VESA mode <paramref name="modeNumber"/> and returns the AX status word.
+    /// </summary>
+    public ushort VbeSetMode(ushort modeNumber) {
         // VBE 1.0/1.2 does not support LFB; bit 14 is ignored (banked mode is always used)
         bool dontClearDisplay = (modeNumber & (ushort)VbeModeFlags.DontClearMemory) != 0;
         ushort mode = (ushort)(modeNumber & (ushort)VbeModeFlags.ModeNumberMask);
@@ -1090,8 +1334,7 @@ public class VgaBios : InterruptHandler, IVideoInt10Handler, IVesaBiosExtension 
                 _logger.LogWarning("{ClassName} INT 10 4F02 VbeSetMode - Unsupported mode 0x{Mode:X4}",
                     nameof(VgaBios), mode);
             }
-            State.AX = (ushort)VbeStatus.Failed;
-            return;
+            return (ushort)VbeStatus.Failed;
         }
 
         ModeFlags flags = ModeFlags.Legacy | (ModeFlags)_biosDataArea.ModesetCtl & (ModeFlags.NoPalette | ModeFlags.GraySum);
@@ -1106,7 +1349,33 @@ public class VgaBios : InterruptHandler, IVideoInt10Handler, IVesaBiosExtension 
 
         _vgaFunctions.VgaSetMode(internalMode.Value, flags);
 
-        State.AX = (ushort)VbeStatus.Success;
+        return (ushort)VbeStatus.Success;
+    }
+
+    /// <inheritdoc cref="IVesaBiosExtension.VbeWindowControl"/>
+    public void VbeWindowControl() {
+        (State.AX, State.DX) = VbeWindowControl(State.BX, State.DX);
+    }
+
+    /// <summary>
+    ///     Moves window A to <paramref name="position"/>, or returns its position, as
+    ///     <paramref name="operationAndWindow"/> (BX) selects. Returns the AX status word and DX.
+    /// </summary>
+    public (ushort status, ushort position) VbeWindowControl(ushort operationAndWindow, ushort position) {
+        const byte windowA = 0;
+        byte window = (byte)operationAndWindow;
+        VbeWindowOperation operation = (VbeWindowOperation)(operationAndWindow >> 8);
+        if (window == windowA && operation == VbeWindowOperation.Return) {
+            return ((ushort)VbeStatus.Success, _vgaFunctions.GetWindowBank());
+        }
+        if (window == windowA && operation == VbeWindowOperation.Select && _vgaFunctions.TrySetWindowBank(position)) {
+            return ((ushort)VbeStatus.Success, position);
+        }
+        if (_logger.IsEnabled(LogLevel.Warning)) {
+            _logger.LogWarning("{ClassName} INT 10 4F05 VbeWindowControl - Unsupported BX=0x{OperationAndWindow:X4} DX=0x{Position:X4}",
+                nameof(VgaBios), operationAndWindow, position);
+        }
+        return ((ushort)VbeStatus.Failed, position);
     }
 
     /// <summary>
@@ -1117,6 +1386,8 @@ public class VgaBios : InterruptHandler, IVideoInt10Handler, IVesaBiosExtension 
     /// </summary>
     private static (ushort width, ushort height, byte bpp, bool supported) GetVesaModeParams(ushort mode) {
         return mode switch {
+            VbeConstants.VesaMode640x400x256 => (640, 400, 8, true),
+            VbeConstants.VesaMode640x480x256 => (640, 480, 8, true),
             VbeConstants.VesaMode800x600x16 => (800, 600, 4, true),
             _ => (0, 0, 0, false)
         };
@@ -1128,11 +1399,11 @@ public class VgaBios : InterruptHandler, IVideoInt10Handler, IVesaBiosExtension 
     /// Per VBE 1.2 spec, only modes with actual hardware support should be settable.
     /// </summary>
     private static int? MapVesaModeToInternal(ushort vesaMode) {
-        // Only map modes that have actual internal VGA mode support
-        // The emulator currently only supports standard VGA modes + mode 0x6A (800x600x16)
-        // High-color/true-color modes and higher resolutions require SVGA hardware
+        // High-color/true-color modes and higher 256-color resolutions require SVGA hardware
         // that is not emulated, so they return null (unsupported)
         return vesaMode switch {
+            VbeConstants.VesaMode640x400x256 => VbeConstants.InternalMode640x400x256,
+            VbeConstants.VesaMode640x480x256 => VbeConstants.InternalMode640x480x256,
             VbeConstants.VesaMode800x600x16 => VbeConstants.InternalMode800x600x16,
             // All other VESA modes are not supported by the current VGA emulation
             _ => null
@@ -1153,19 +1424,28 @@ public class VgaBios : InterruptHandler, IVideoInt10Handler, IVesaBiosExtension 
 
     /// <inheritdoc />
     public VideoFunctionalityInfo GetFunctionalityInfo() {
-        ushort segment = State.ES;
-        ushort offset = State.DI;
+        (VideoFunctionalityInfo info, byte al) = GetFunctionalityInfo(State.BX, State.ES, State.DI);
+        State.AL = al;
+        return info;
+    }
 
-        switch (State.BX) {
+    /// <summary>
+    ///     Writes the video functionality information block at
+    ///     <paramref name="segment"/>:<paramref name="offset"/> for function
+    ///     <paramref name="function"/> and returns it with the AL status.
+    /// </summary>
+    public (VideoFunctionalityInfo info, byte status) GetFunctionalityInfo(ushort function, ushort segment, ushort offset) {
+        byte al;
+        switch (function) {
             case 0x0:
-                State.AL = BiosConstants.FunctionalityInfoSupported;
+                al = BiosConstants.FunctionalityInfoSupported;
                 break;
             default:
                 if (_logger.IsEnabled(LogLevel.Warning)) {
                     _logger.LogWarning("{ClassName} INT 10 1B: {MethodName} - Unsupported subFunction 0x{SubFunction:X2}",
-                        nameof(VgaBios), nameof(GetFunctionalityInfo), State.BX);
+                        nameof(VgaBios), nameof(GetFunctionalityInfo), function);
                 }
-                State.AL = 0;
+                al = 0;
                 break;
         }
 
@@ -1210,7 +1490,7 @@ public class VgaBios : InterruptHandler, IVideoInt10Handler, IVesaBiosExtension 
             _logger.LogWarning("{ClassName} INT 10 1B: {MethodName} - experimental! {@Summary}",
                 nameof(VgaBios), nameof(GetFunctionalityInfo), info.CreateFunctionalityInfoLogSnapshot());
         }
-        return info;
+        return (info, al);
     }
 
     /// <summary>

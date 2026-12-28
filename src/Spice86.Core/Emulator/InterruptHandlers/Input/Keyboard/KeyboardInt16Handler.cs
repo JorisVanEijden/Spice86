@@ -1,12 +1,12 @@
 using Microsoft.Extensions.Logging;
 namespace Spice86.Core.Emulator.InterruptHandlers.Input.Keyboard;
 
-
 using Spice86.Core.Emulator.CPU;
 using Spice86.Core.Emulator.Devices.Input.Keyboard;
 using Spice86.Core.Emulator.Function;
 using Spice86.Core.Emulator.InterruptHandlers.Bios.Structures;
 using Spice86.Core.Emulator.InterruptHandlers.Common.Callback;
+using Spice86.Core.Emulator.InterruptHandlers.Common.Contracts;
 using Spice86.Core.Emulator.InterruptHandlers.Common.MemoryWriter;
 using Spice86.Core.Emulator.IOPorts;
 using Spice86.Core.Emulator.Memory;
@@ -32,26 +32,16 @@ public class KeyboardInt16Handler : InterruptHandler {
     /// <param name="functionHandlerProvider">Provides current call flow handler to peek call stack.</param>
     /// <param name="stack">The CPU stack.</param>
     /// <param name="state">The CPU state.</param>
+    /// <param name="serviceCallEvents">The service call events the handler reports its service calls to.</param>
     /// <param name="loggerService">The logger service implementation.</param>
     /// <param name="biosKeyboardBuffer">The FIFO queue used to store keyboard keys for the BIOS.</param>
     public KeyboardInt16Handler(IMemory memory, IOPortDispatcher ioPortDispatcher, BiosDataArea biosDataArea,
-        IFunctionHandlerProvider functionHandlerProvider, Stack stack, State state,
+        IFunctionHandlerProvider functionHandlerProvider, Stack stack, State state, ServiceCallEvents serviceCallEvents,
         ILogger loggerService, BiosKeyboardBuffer biosKeyboardBuffer)
-        : base(memory, functionHandlerProvider, stack, state, loggerService) {
+        : base(memory, functionHandlerProvider, stack, state, serviceCallEvents, loggerService) {
         _biosDataArea = biosDataArea;
         _ioPortDispatcher = ioPortDispatcher;
         _biosKeyboardBuffer = biosKeyboardBuffer;
-        FillDispatchTable();
-    }
-
-    private void FillDispatchTable() {
-        AddAction(0x01, () => GetKeystrokeStatus(true));
-        AddAction(0x02, GetShiftFlags);
-        AddAction(0x03, SetTypematicRateAndDelay);
-        AddAction(0x05, () => StoreKeystroke(true));
-        AddAction(0x10, GetEnhancedKeystroke);
-        AddAction(0x11, () => GetEnhancedKeystrokeStatus(true));
-        AddAction(0x1D, () => Unsupported(0x1D));
     }
 
     /// <summary>
@@ -92,16 +82,23 @@ public class KeyboardInt16Handler : InterruptHandler {
     /// source: <a href="https://github.com/gawlas/IBM-PC-BIOS" /> <br/>
     /// Used by (for example): <a href="https://www.the8bitguy.com/product/planet-x3-for-ms-dos-computers/">Planet X3</a>
     /// </remarks>
+    [InterruptService(0x03, Reads = CpuValues.Ah | CpuValues.Al | CpuValues.Bx, Writes = CpuValues.None, Memory = ServiceMemoryEffect.None, Io = true)]
     public void SetTypematicRateAndDelay() {
-        switch (State.AL) {
+        SetTypematicRateAndDelay(State.AL, State.BX);
+    }
+
+    /// <summary>Sets the typematic rate and delay; AL selects the function, BL the rate
+    /// and BH the delay.</summary>
+    public void SetTypematicRateAndDelay(byte al, ushort bx) {
+        switch (al) {
             case TypematicFunctionConsts.SetDefaultFunction:
                 _ioPortDispatcher.WriteByte(KeyboardPorts.Data, (byte)KeyboardCommand.SetTypeRate);
                 _ioPortDispatcher.WriteByte(KeyboardPorts.Data, TypematicFunctionConsts.DefaultRateAndDelayValue);
                 break;
             case TypematicFunctionConsts.SetRateAndDelayFunction:
-                if ((State.BL & TypematicFunctionConsts.RateMask) == 0 && (State.BH & TypematicFunctionConsts.DelayMask) == 0) {
+                if (((bx & 0xFF) & TypematicFunctionConsts.RateMask) == 0 && ((bx >> 8) & TypematicFunctionConsts.DelayMask) == 0) {
                     _ioPortDispatcher.WriteByte(KeyboardPorts.Data, (byte)KeyboardCommand.SetTypeRate);
-                    byte rateAndDelay = (byte)(State.BH << TypematicFunctionConsts.DelayShiftCount | State.BL);
+                    byte rateAndDelay = (byte)(((bx >> 8) << TypematicFunctionConsts.DelayShiftCount) | (bx & 0xFF));
                     _ioPortDispatcher.WriteByte(KeyboardPorts.Data, rateAndDelay);
                 }
                 break;
@@ -109,13 +106,17 @@ public class KeyboardInt16Handler : InterruptHandler {
                 if (LoggerService.IsEnabled(LogLevel.Warning)) {
                     LoggerService.LogWarning(
                         "{ClassName} INT {Int:X2} {operation}: Unhandled {MethodName} command.",
-                        nameof(KeyboardInt16Handler), VectorNumber, State.AL, nameof(SetTypematicRateAndDelay));
+                        nameof(KeyboardInt16Handler), VectorNumber, al, nameof(SetTypematicRateAndDelay));
                 }
                 break;
         }
     }
 
-    private void Unsupported(int operation) {
+    [InterruptService(0x1D, Name = "Unsupported", Reads = CpuValues.Ah)]
+    private void UnsupportedKeyboardService() => Unsupported(0x1D);
+
+    /// <summary>Logs and ignores an unsupported keyboard operation.</summary>
+    public void Unsupported(int operation) {
         if (LoggerService.IsEnabled(LogLevel.Warning)) {
             LoggerService.LogWarning(
                 "{ClassName} INT {Int:X2} {operation}: Unhandled/undocumented keyboard interrupt called, will ignore",
@@ -146,11 +147,12 @@ public class KeyboardInt16Handler : InterruptHandler {
     ///     iret
     /// 
     ///     L_GET_KEY:
+    ///     cli        ; check and dequeue run with interrupts disabled
     ///     int 0A0h   ; CallbackHasKey -> sets ZF=0 if a key is present
     ///     jnz have_key
-    ///     int 09h    ; invoke hardware keyboard ISR (IRQ1) to fetch a key
+    ///     sti        ; wait with interrupts enabled so IRQ 1 can deliver the next key
     ///     jmp short L_GET_KEY
-    /// 
+    ///
     ///     have_key:
     ///     int 0A1h   ; CallbackDequeueAndSetAx -> AX = (scan<<8 | ascii)
     ///     iret
@@ -189,14 +191,18 @@ public class KeyboardInt16Handler : InterruptHandler {
         memoryAsmWriter.RegisterAndWriteCallback(VectorNumber, Run);
         memoryAsmWriter.WriteIret();
 
-        // L_GET_KEY:
+        // L_GET_KEY: the buffer check and the dequeue run with interrupts disabled, so an interrupt
+        // handler cannot take the key between them.
+        memoryAsmWriter.WriteCli();
         // callback HasKey (sets ZF=0 when key present)
         memoryAsmWriter.RegisterAndWriteCallback(CallbackNumbers.KeyboardHasKey, CallbackHasKey);
-        // JNZ have_key (+0x04 to skip INT 09h and the backward jump)
-        memoryAsmWriter.WriteJnz(4);
-        // INT 09h
-        memoryAsmWriter.WriteInt(0x09);
-        // JMP short back to L_AH00 (-0x10)
+        // JNZ have_key (+0x03 to skip the STI and the backward jump)
+        memoryAsmWriter.WriteJnz(3);
+        // INT clears IF, but a new key reaches the BIOS buffer only through IRQ 1 (and through any INT 9
+        // handler a program installed), so the empty-buffer wait enables interrupts. The jmp is the STI
+        // shadow instruction: a pending IRQ is delivered at the loop head, before cli runs again.
+        memoryAsmWriter.WriteSti();
+        // JMP short back to L_GET_KEY (-0x0A)
         memoryAsmWriter.WriteJumpShort(-10);
         // have_key: dequeue and set AX, then IRET
         memoryAsmWriter.RegisterAndWriteCallback(CallbackNumbers.KeyboardDequeueAndSetAx, CallbackDequeueAndSetAx);
@@ -208,10 +214,12 @@ public class KeyboardInt16Handler : InterruptHandler {
     // Callbacks used by the in-memory INT 16h stub
     private void CallbackHasKey() {
         // ZF = 1 when empty, 0 when a key is available
-        SetZeroFlag(_biosKeyboardBuffer.IsEmpty, false);
+        State.ZeroFlag = _biosKeyboardBuffer.IsEmpty;
     }
 
     private void CallbackDequeueAndSetAx() {
+        // AH=00h and AH=10h never reach Run(int): the stub waits for a key itself and ends here.
+        NotifyServiceCall(State.AH);
         if (!TryGetPendingKeyCode(out ushort? keyCode)) {
             return;
         }
@@ -226,22 +234,43 @@ public class KeyboardInt16Handler : InterruptHandler {
     /// <remarks>AH is the scan code, AL is the ASCII character code</remarks>
     /// <remarks>Returns <c>0</c> if no key is available. Should not happen for emulated programs, see ASM above.</remarks>
     public void GetKeystroke() {
+        State.AX = ReadKeystroke();
+    }
+
+    /// <summary>Dequeues and returns the pending key code (AH = scan code, AL = ASCII);
+    /// returns 0 when no key is available.</summary>
+    public ushort ReadKeystroke() {
         if (LoggerService.IsEnabled(LogLevel.Trace)) {
             LoggerService.LogTrace("READ KEY STROKE");
         }
         if (TryGetPendingKeyCode(out ushort? keyCode)) {
             _biosKeyboardBuffer.DequeueKeyCode();
-            State.AX = keyCode.Value;
-        } else {
-            State.AX = 0; // No key available
+            return keyCode.Value;
         }
+        return 0; // No key available
     }
 
-    public void GetShiftFlags() {
+    /// <summary>Returns the BIOS keyboard shift-flag byte.</summary>
+    public byte GetShiftFlags() {
         if (LoggerService.IsEnabled(LogLevel.Trace)) {
             LoggerService.LogTrace("GET SHIFT FLAGS");
         }
-        State.AL = _biosDataArea.KeyboardStatusFlag;
+        return _biosDataArea.KeyboardStatusFlag;
+    }
+
+    [InterruptService(0x02, Name = nameof(GetShiftFlags), Reads = CpuValues.Ah, Writes = CpuValues.Al, Memory = ServiceMemoryEffect.Read)]
+    public void WriteShiftFlags() {
+        State.AL = GetShiftFlags();
+    }
+
+    /// <summary>Stores <paramref name="keyCode"/> in the BIOS keyboard buffer; AL is 0 on
+    /// success with CF clear, 1 with CF set when the buffer is full.</summary>
+    public (byte errorCode, bool failed) StoreKeystroke(ushort keyCode) {
+        if (LoggerService.IsEnabled(LogLevel.Trace)) {
+            LoggerService.LogTrace("STORE KEYSTROKE {KeyCode}", keyCode);
+        }
+        bool enqueued = _biosKeyboardBuffer.EnqueueKeyCode(keyCode);
+        return enqueued ? ((byte)0, false) : ((byte)1, true);
     }
 
     /// <summary>
@@ -249,18 +278,11 @@ public class KeyboardInt16Handler : InterruptHandler {
     /// Writes the key code in CX (CH=scan code, CL=ASCII character) into the
     /// BIOS keyboard buffer. On success AL=0, CF=0; if the buffer is full, AL=1, CF=1.
     /// </summary>
-    public void StoreKeystroke(bool calledFromVm) {
-        ushort keyCode = State.CX;
-        if (LoggerService.IsEnabled(LogLevel.Trace)) {
-            LoggerService.LogTrace("STORE KEYSTROKE {KeyCode}", keyCode);
-        }
-        bool enqueued = _biosKeyboardBuffer.EnqueueKeyCode(keyCode);
-        State.AL = enqueued ? (byte)0 : (byte)1;
-        if (enqueued) {
-            SetCarryFlag(false, calledFromVm);
-        } else {
-            SetCarryFlag(true, calledFromVm);
-        }
+    [InterruptService(0x05, Reads = CpuValues.Ah | CpuValues.Cx, Writes = CpuValues.Al | CpuValues.Carry, Memory = ServiceMemoryEffect.ReadWrite,
+        Implementation = nameof(StoreKeystroke), Inputs = [CpuValues.Cx])]
+    public void StoreKeystroke() {
+        (State.AL, bool carryFlag) = StoreKeystroke(State.CX);
+        SetCarryFlag(carryFlag);
     }
 
     /// <summary>
@@ -286,11 +308,10 @@ public class KeyboardInt16Handler : InterruptHandler {
         return TryGetPendingKeyCode(out _);
     }
 
-    /// <summary>
-    /// Returns in the AX CPU register the pending key code without removing it from the BIOS keyboard buffer. Returns 0 in AX with the CPU Zero Flag set if there was nothing in the buffer.
-    /// </summary>
-    /// <param name="calledFromVm"><c>True</c> ff the method was called by internal emulator code, <c>False</c> otherwise.</param>
-    public void GetKeystrokeStatus(bool calledFromVm) {
+    /// <summary>Returns the pending key code in AX without dequeuing, and ZF set when
+    /// the buffer is empty; when the peek cannot classify the pending code the caller's
+    /// AX and ZF are preserved.</summary>
+    public (ushort ax, bool zeroFlag) ReadKeystrokeStatus(ushort previousAx, bool previousZero) {
         if (LoggerService.IsEnabled(LogLevel.Trace)) {
             LoggerService.LogTrace("KEY STROKE STATUS");
         }
@@ -300,21 +321,27 @@ public class KeyboardInt16Handler : InterruptHandler {
         // AH = scan code
         // AL = ASCII character or zero if special function key
         if (_biosKeyboardBuffer.IsEmpty) {
-            SetZeroFlag(true, calledFromVm);
-            State.AX = 0;
-        } else {
-            ushort? keyCode = _biosKeyboardBuffer.PeekKeyCode();
-            if (keyCode != null) {
-                SetZeroFlag(false, calledFromVm);
-                State.AX = keyCode.Value;
-            }
+            return (0, true);
         }
+        ushort? keyCode = _biosKeyboardBuffer.PeekKeyCode();
+        return keyCode is { } code ? (code, false) : (previousAx, previousZero);
+    }
+
+    /// <summary>
+    /// Returns in the AX CPU register the pending key code without removing it from the BIOS keyboard buffer. Returns 0 in AX with the CPU Zero Flag set if there was nothing in the buffer.
+    /// </summary>
+    [InterruptService(0x01, Name = "GetKeystrokeStatus", Reads = CpuValues.Ah, Writes = CpuValues.Ax | CpuValues.Zero, Memory = ServiceMemoryEffect.Read,
+        Implementation = nameof(ReadKeystrokeStatus), Inputs = [CpuValues.Ax, CpuValues.Zero])]
+    public void WriteKeystrokeStatus() {
+        (State.AX, bool zeroFlag) = ReadKeystrokeStatus(State.AX, ReadZeroFlag());
+        SetZeroFlag(zeroFlag);
     }
 
     /// <summary>
     /// INT 16h, AH=10h - Get Enhanced Keystroke (enhanced keyboards).
     /// Returns key in AX (AH=scan, AL=ascii), dequeuing one key if available.
     /// </summary>
+    [InterruptService(0x10, Unknown = true)]
     public void GetEnhancedKeystroke() {
         GetKeystroke();
     }
@@ -323,9 +350,11 @@ public class KeyboardInt16Handler : InterruptHandler {
     /// INT 16h, AH=11h - Check Enhanced Keystroke Status (enhanced keyboards).
     /// Returns key in AX without dequeuing and updates ZF like AH=01h.
     /// </summary>
-    /// <param name="calledFromVm"><c>True</c> if the method was called by internal emulator code, <c>False</c> otherwise.</param>
-    public void GetEnhancedKeystrokeStatus(bool calledFromVm) {
-        GetKeystrokeStatus(calledFromVm);
+    [InterruptService(0x11, Reads = CpuValues.Ah, Writes = CpuValues.Ax | CpuValues.Zero, Memory = ServiceMemoryEffect.Read,
+        Implementation = nameof(ReadKeystrokeStatus), Inputs = [CpuValues.Ax, CpuValues.Zero])]
+    public void GetEnhancedKeystrokeStatus() {
+        (State.AX, bool zeroFlag) = ReadKeystrokeStatus(State.AX, ReadZeroFlag());
+        SetZeroFlag(zeroFlag);
     }
 
     /// <summary>

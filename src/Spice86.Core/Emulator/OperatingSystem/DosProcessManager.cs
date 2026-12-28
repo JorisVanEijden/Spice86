@@ -6,14 +6,17 @@ using Spice86.Core.Emulator.Boot;
 using Spice86.Core.Emulator.CPU;
 using Spice86.Core.Emulator.Devices.Sound;
 using Spice86.Core.Emulator.InterruptHandlers.Mscdex;
+using Spice86.Core.Emulator.LoadableFile;
 using Spice86.Core.Emulator.LoadableFile.Dos;
 using Spice86.Core.Emulator.Memory;
 using Spice86.Core.Emulator.Memory.ReaderWriter;
 using Spice86.Core.Emulator.OperatingSystem.Batch;
 using Spice86.Core.Emulator.OperatingSystem.Enums;
 using Spice86.Core.Emulator.OperatingSystem.Structures;
+using Spice86.Core.Emulator.ReverseEngineer;
 using Spice86.Core.Emulator.ReverseEngineer.DataStructure.Array;
 using Spice86.Shared.Emulator.Dos;
+using Spice86.Shared.Emulator.Errors;
 using Spice86.Shared.Emulator.Memory;
 using Spice86.Shared.Interfaces;
 using Spice86.Shared.Utils;
@@ -41,6 +44,8 @@ public class DosProcessManager : IDosBatchExecutionHost, ICurrentProcessNameProv
     private const byte CtrlBreakVectorNumber = 0x23;
     private const byte CriticalErrorVectorNumber = 0x24;
     private const byte RetfOpcode = 0xCB;
+    // A batch file that loops around a missing program would never give control back.
+    private const int MaxConsecutiveBatchLoadFailures = 1000;
     private readonly DosMemoryManager _memoryManager;
     private readonly DosTables _dosTables;
     private readonly DosFileManager _fileManager;
@@ -50,8 +55,18 @@ public class DosProcessManager : IDosBatchExecutionHost, ICurrentProcessNameProv
     private readonly State _state;
     private readonly ILogger _loggerService;
     private readonly DosBatchExecutionEngine _batchExecutionEngine;
+    private readonly LoadedImageRegistry _loadedImageRegistry;
+    private readonly RecordedRunFacts _recordedRunFacts;
 
     private readonly Stack<ResidentBlockInfo> _pendingResidentBlocks = new();
+    private byte? _nextTerminationExitCode;
+
+    // Parent DS/ES saved when an EXEC LoadAndExecute child is started, keyed by the EXEC child's
+    // PSP segment, so the pair is consumed only when that exact child terminates. A caller-managed
+    // child (AH=55h) has its own PSP and therefore never consumes another launch's pending pair.
+    // Emulator-owned storage: the guest stack below the parent's frame is not safe, because
+    // caller-managed child PSPs share the caller stack and can reuse those words.
+    private readonly Dictionary<ushort, (ushort Ds, ushort Es)> _execOwnedParentSegments = new();
 
     /// <summary>
     /// The segment address where the root COMMAND.COM PSP is created.
@@ -117,7 +132,10 @@ public class DosProcessManager : IDosBatchExecutionHost, ICurrentProcessNameProv
     /// <param name="mixer">The software audio mixer, used to stream CD audio when an image is mounted.</param>
     /// <param name="activityNotifier">Notifier that surfaces per-drive read/write activity to UI subscribers.</param>
     /// <param name="batchDisplayCommandHandler">Batch-specific display command handler used by screen-related builtins such as CLS.</param>
+    /// <param name="loadedImageRegistry">Records every program image the load paths write.</param>
+    /// <param name="recordedRunFacts">Records the entries terminates resume at through batch launches.</param>
     /// <param name="envVars">The initial host environment variables to seed the master environment block.</param>
+    /// <param name="dosDateTime">The DOS date and time model the batch DATE and TIME commands share with INT 21h.</param>
     /// <param name="loggerService">Logger for emitting diagnostic information during process lifecycle changes.</param>
     public DosProcessManager(IMemory memory, Stack stack, State state,
         DosMemoryManager dosMemoryManager,
@@ -128,7 +146,9 @@ public class DosProcessManager : IDosBatchExecutionHost, ICurrentProcessNameProv
         ISoundChannelCreator channelCreator,
         IDriveActivityNotifier activityNotifier,
         IBatchDisplayCommandHandler batchDisplayCommandHandler,
-        IDictionary<string, string> envVars, ILogger loggerService) {
+        LoadedImageRegistry loadedImageRegistry,
+        RecordedRunFacts recordedRunFacts,
+        IDictionary<string, string> envVars, DosDateTime dosDateTime, ILogger loggerService) {
         _sda = new(memory, MemoryUtils.ToPhysicalAddress(DosSwappableDataArea.BaseSegment, 0));
         _memory = memory;
         _memoryManager = dosMemoryManager;
@@ -139,6 +159,8 @@ public class DosProcessManager : IDosBatchExecutionHost, ICurrentProcessNameProv
         _driveManager = dosDriveManager;
         _state = state;
         _loggerService = loggerService;
+        _loadedImageRegistry = loadedImageRegistry;
+        _recordedRunFacts = recordedRunFacts;
         _batchExecutionEngine = new DosBatchExecutionEngine(_fileManager,
             _driveManager,
             driveStatusProvider,
@@ -147,12 +169,17 @@ public class DosProcessManager : IDosBatchExecutionHost, ICurrentProcessNameProv
             activityNotifier,
             batchDisplayCommandHandler,
             this,
+            dosDateTime,
             _loggerService);
         _environmentVariables = new();
         _interruptVectorTable = new(memory);
 
         if (!envVars.ContainsKey("PATH")) {
             envVars.Add("PATH", $"{_driveManager.CurrentDrive.DosVolume}{DosDriveManager.DirectorySeparatorChar}");
+        }
+
+        if (!envVars.ContainsKey("COMSPEC")) {
+            envVars.Add("COMSPEC", "Z:\\COMMAND.COM");
         }
 
         foreach (KeyValuePair<string, string> envVar in envVars) {
@@ -186,14 +213,22 @@ public class DosProcessManager : IDosBatchExecutionHost, ICurrentProcessNameProv
     /// Gets or sets the return code of the last terminated child process.
     /// </summary>
     /// <remarks>
+    /// Stored in the SDA at offset 14h, where real DOS keeps it for INT 21h/4Dh.
     /// The low byte (AL) contains the exit code, and the high byte (AH) contains
     /// the termination type. See <see cref="DosTerminationType"/> for termination types.
     /// </remarks>
-    public ushort LastChildReturnCode { get; set; }
+    public ushort LastChildReturnCode {
+        get => _sda.ReturnCode;
+        set => _sda.ReturnCode = value;
+    }
 
     internal DosBatchExecutionEngine BatchExecutionEngine => _batchExecutionEngine;
 
     internal DosDriveManager DriveManager => _driveManager;
+
+    internal void SetNextTerminationExitCode(byte exitCode) {
+        _nextTerminationExitCode = exitCode;
+    }
 
     internal string? GetEnvironmentVariable(string variableName) {
         if (string.IsNullOrWhiteSpace(variableName)) {
@@ -349,23 +384,24 @@ public class DosProcessManager : IDosBatchExecutionHost, ICurrentProcessNameProv
     public DosExecResult LoadOrLoadAndExecute(string programName, DosExecParameterBlock paramBlock,
         string commandTail, DosExecLoadType loadType, ushort environmentSegment) {
         // Read CS:IP from the stack to get the address where the parent will resume.
-        ushort callerIP = _stack.Peek16(0);
-        ushort callerCS = _stack.Peek16(2);
-        return LoadOrLoadAndExecuteInternal(programName, paramBlock, commandTail, loadType, environmentSegment, callerCS, callerIP);
+        SegmentedAddress callerAddress = _stack.PeekInterruptFrameReturnAddress();
+        return LoadOrLoadAndExecuteInternal(programName, paramBlock, commandTail, loadType, environmentSegment, callerAddress.Segment, callerAddress.Offset);
     }
 
     /// <summary>
-    /// Loads the initial DOS program before emulation starts. Uses explicit return address since there's no valid stack frame.
+    /// Loads the initial DOS program before emulation starts. Uses an explicit return address since there's no valid
+    /// stack frame to read the caller's return address from.
     /// </summary>
     /// <param name="programName">DOS path to the program to load.</param>
     /// <param name="paramBlock">The EXEC parameter block containing FCB pointers and initial register outputs.</param>
     /// <param name="commandTail">The command tail passed to the child process.</param>
     /// <param name="environmentSegment">Optional environment block to inherit; 0 clones the parent's environment.</param>
+    /// <param name="callerAddress">Address the child resumes at on termination (0:0 for the root batch context, whose pump takes over).</param>
     /// <returns>EXEC result metadata indicating success, failure code, and entry register values.</returns>
     internal DosExecResult LoadInitialProgram(string programName, DosExecParameterBlock paramBlock,
-        string commandTail, ushort environmentSegment) {
-        // Initial program has no caller - use 0:0 as placeholder. Parent is root COMMAND.COM so we halt on terminate anyway.
-        return LoadOrLoadAndExecuteInternal(programName, paramBlock, commandTail, DosExecLoadType.LoadAndExecute, environmentSegment, 0, 0);
+        string commandTail, ushort environmentSegment, SegmentedAddress callerAddress) {
+        return LoadOrLoadAndExecuteInternal(programName, paramBlock, commandTail,
+            DosExecLoadType.LoadAndExecute, environmentSegment, callerAddress.Segment, callerAddress.Offset);
     }
 
     /// <summary>
@@ -374,11 +410,12 @@ public class DosProcessManager : IDosBatchExecutionHost, ICurrentProcessNameProv
     /// </summary>
     /// <param name="comBytes">Raw COM program bytes to load at PSP+100h.</param>
     /// <returns>EXEC result metadata indicating success or failure.</returns>
-    internal DosExecResult LoadInitialProgramFromBytes(byte[] comBytes) {
+    internal DosExecResult LoadInitialProgramFromBytes(byte[] comBytes, SegmentedAddress callerAddress) {
         DosExecParameterBlock paramBlock = new(new ByteArrayReaderWriter(new byte[DosExecParameterBlock.Size]), 0);
         return HandleComFileLoading(paramBlock, string.Empty, DosExecLoadType.LoadAndExecute,
-            0, 0, 0, _sda.CurrentProgramSegmentPrefix,
-            "BATCH$$$.COM", comBytes, null, _state.SS, (ushort)(_state.SP - IregsFrameSize));
+            0, callerAddress.Offset, callerAddress.Segment, _sda.CurrentProgramSegmentPrefix,
+            "BATCH$$$.COM", LoadedImageKind.InternalBatchProgram,
+            comBytes, null, _state.SS, (ushort)(_state.SP - IregsFrameSize));
     }
 
     internal DosExecResult LoadInitialBootProgram(char driveLetter) {
@@ -393,7 +430,7 @@ public class DosProcessManager : IDosBatchExecutionHost, ICurrentProcessNameProv
         }
 
         byte driveNumber = normalizedDriveLetter == 'B' ? (byte)1 : (byte)0;
-        PCBootLoader bootLoader = new(_memory, _state, _loggerService);
+        PCBootLoader bootLoader = new(_memory, _state, _loadedImageRegistry, _loggerService);
         if (!bootLoader.TryBootFromFloppyImage(imageData, driveNumber, floppyDrive.ImagePath)) {
             return DosExecResult.Fail(DosErrorCode.FormatInvalid);
         }
@@ -411,12 +448,11 @@ public class DosProcessManager : IDosBatchExecutionHost, ICurrentProcessNameProv
                 parentPspSegment);
         }
 
-        string? hostPath = _fileManager.GetFullHostExecutablePathFromDos(programName) ?? programName;
-        if (string.IsNullOrWhiteSpace(hostPath) || !File.Exists(hostPath)) {
+        byte[] fileBytes;
+        string programPath;
+        if (!TryReadProgramFile(programName, out fileBytes, out programPath)) {
             return DosExecResult.Fail(DosErrorCode.FileNotFound);
         }
-
-        byte[] fileBytes = File.ReadAllBytes(hostPath);
 
         ushort parentSS = _state.SS;
         ushort parentSP = _state.SP;
@@ -426,31 +462,53 @@ public class DosProcessManager : IDosBatchExecutionHost, ICurrentProcessNameProv
 
         // Allocate environment block FIRST before allocating program memory, as we might decide to take ALL the remaining free memory
         DosMemoryControlBlock? envBlock = null;
-        if (environmentSegment == 0 && !TryAllocateEnvironmentBlock(parentPspSegment, hostPath, out envBlock)) {
+        if (!TryAllocateEnvironmentBlock(parentPspSegment, environmentSegment, programPath, out envBlock)) {
             return DosExecResult.Fail(DosErrorCode.InsufficientMemory);
         }
 
-        DosExecResult? result = null;
-
         if (fileBytes.Length >= DosExeFile.MinExeSize) {
-            // Try to load as EXE first if it looks like an EXE file
             DosExeFile exeFile = new DosExeFile(new ByteArrayReaderWriter(fileBytes));
             if (exeFile.IsValid) {
-                result = HandleExeFileLoading(paramBlock, commandTail, loadType,
-                    environmentSegment, callerIP, callerCS, parentPspSegment, hostPath,
+                return HandleExeFileLoading(paramBlock, commandTail, loadType,
+                    environmentSegment, callerIP, callerCS, parentPspSegment, programPath,
                     envBlock, exeFile, parentSS, parentReservedSP);
             }
         }
 
-        if (result?.Success is false or null) {
-            // If file has .EXE signature but isn't a valid EXE, fall through to try COM loading
-            // This matches FreeDOS behavior
-            result = HandleComFileLoading(paramBlock, commandTail, loadType,
-                environmentSegment, callerIP, callerCS, parentPspSegment,
-                hostPath, fileBytes, envBlock, parentSS, parentReservedSP);
-        }
+        return HandleComFileLoading(paramBlock, commandTail, loadType,
+            environmentSegment, callerIP, callerCS, parentPspSegment,
+            programPath, LoadedImageKind.DosProgram, fileBytes, envBlock, parentSS, parentReservedSP);
+    }
 
-        return result;
+    /// <summary>
+    /// Reads the program image through the DOS VM, so folder, image and memory drives all resolve the same way.
+    /// </summary>
+    /// <param name="programName">DOS path of the program to read.</param>
+    /// <param name="fileBytes">The program bytes on success.</param>
+    /// <param name="programPath">The fully qualified DOS path of the program on success.</param>
+    /// <returns><see langword="true"/> when the program was opened on a DOS drive.</returns>
+    private bool TryReadProgramFile(string programName, out byte[] fileBytes, out string programPath) {
+        fileBytes = [];
+        programPath = programName;
+        if (!_driveManager.TryOpenRead(programName, out string? fullDosPath, out Stream? fileStream)
+            || fileStream is null) {
+            return false;
+        }
+        programPath = fullDosPath ?? programName;
+        using (Stream stream = fileStream) {
+            using MemoryStream buffer = new();
+            stream.CopyTo(buffer);
+            fileBytes = buffer.ToArray();
+        }
+        return true;
+    }
+
+    private bool CanOpenProgramFile(string programName) {
+        if (!_driveManager.TryOpenRead(programName, out _, out Stream? fileStream) || fileStream is null) {
+            return false;
+        }
+        fileStream.Dispose();
+        return true;
     }
 
     private DosExecResult HandleExeFileLoading(DosExecParameterBlock paramBlock,
@@ -460,9 +518,9 @@ public class DosProcessManager : IDosBatchExecutionHost, ICurrentProcessNameProv
         ushort parentSS, ushort parentReservedSP) {
         DosMemoryControlBlock? block = _memoryManager.ReserveSpaceForExe(exeFile);
         if (block is null) {
-            // Free the environment block we just allocated
+            // Free the environment block we just allocated; coalescing restores the arena capacity
             if (envBlock is not null) {
-                _memoryManager.FreeMemoryBlock(envBlock);
+                _memoryManager.FreeEnvironmentBlock(envBlock.DataBlockSegment, parentPspSegment);
             }
             return DosExecResult.Fail(DosErrorCode.InsufficientMemory);
         }
@@ -476,8 +534,7 @@ public class DosProcessManager : IDosBatchExecutionHost, ICurrentProcessNameProv
         DosProgramSegmentPrefix exePsp = new(_memory, MemoryUtils.ToPhysicalAddress(block.DataBlockSegment, 0));
         // FreeDOS: parent PSP's ps_stack field stores the parent's current iregs frame (only for LoadAndExecute).
         if (loadType == DosExecLoadType.LoadAndExecute) {
-            DosProgramSegmentPrefix parentPsp = new(_memory, MemoryUtils.ToPhysicalAddress(parentPspSegment, 0));
-            parentPsp.StackPointer = new SegmentedAddress(parentSS, parentReservedSP);
+            SaveParentStack(parentPspSegment, block.DataBlockSegment, parentSS, parentReservedSP);
         }
         CopyFcbFromPointer(paramBlock.FirstFcbPointer, exePsp.FirstFileControlBlock);
         CopyFcbFromPointer(paramBlock.SecondFcbPointer, exePsp.SecondFileControlBlock);
@@ -504,23 +561,31 @@ public class DosProcessManager : IDosBatchExecutionHost, ICurrentProcessNameProv
         // For AL=01 (Load Only), DOS fills the EPB with initial CS:IP and SS:SP.
         FillEPBForLoadOnlyMode(paramBlock, loadType, exeResult);
 
+        _loadedImageRegistry.Register(new LoadedImage(LoadedImageKind.DosProgram, hostPath,
+            block.DataBlockSegment,
+            MemoryUtils.ToPhysicalAddress(loadImageSegment, 0), exeFile.ProgramSize,
+            (ushort)(exeFile.InitSS + loadImageSegment)));
+
         return exeResult;
     }
 
     private DosExecResult HandleComFileLoading(DosExecParameterBlock paramBlock,
         string commandTail, DosExecLoadType loadType, ushort environmentSegment,
         ushort callerIP, ushort callerCS, ushort parentPspSegment, string hostPath,
+        LoadedImageKind imageKind,
         byte[] fileBytes, DosMemoryControlBlock? envBlock, ushort parentSS, ushort parentReservedSP) {
         ushort paragraphsNeeded = CalculateParagraphsNeeded(DosProgramSegmentPrefix.PspSize + fileBytes.Length);
 
         // MS-DOS and FreeDOS: COM files are ALWAYS loaded in the largest available area
         DosMemoryControlBlock largestFree = _memoryManager.FindLargestFree();
-        DosMemoryControlBlock? comBlock = _memoryManager.AllocateMemoryBlock(largestFree.Size);
+        DosMemoryControlBlock? comBlock = largestFree.Size >= paragraphsNeeded
+            ? _memoryManager.AllocateMemoryBlock(largestFree.Size)
+            : null;
 
-        if (comBlock is null || largestFree.Size < paragraphsNeeded) {
-            //Free the environment block we just allocated
+        if (comBlock is null) {
+            //Free the environment block we just allocated; coalescing restores the arena capacity
             if (envBlock is not null) {
-                _memoryManager.FreeMemoryBlock(envBlock);
+                _memoryManager.FreeEnvironmentBlock(envBlock.DataBlockSegment, parentPspSegment);
             }
             return DosExecResult.Fail(DosErrorCode.InsufficientMemory);
         }
@@ -534,8 +599,7 @@ public class DosProcessManager : IDosBatchExecutionHost, ICurrentProcessNameProv
         DosProgramSegmentPrefix comPsp = new(_memory, MemoryUtils.ToPhysicalAddress(comBlock.DataBlockSegment, 0));
         // FreeDOS: parent PSP's ps_stack field stores the parent's current iregs frame (only for LoadAndExecute).
         if (loadType == DosExecLoadType.LoadAndExecute) {
-            DosProgramSegmentPrefix parentPspForCom = new(_memory, MemoryUtils.ToPhysicalAddress(parentPspSegment, 0));
-            parentPspForCom.StackPointer = new SegmentedAddress(parentSS, parentReservedSP);
+            SaveParentStack(parentPspSegment, comBlock.DataBlockSegment, parentSS, parentReservedSP);
         }
         CopyFcbFromPointer(paramBlock.FirstFcbPointer, comPsp.FirstFileControlBlock);
         CopyFcbFromPointer(paramBlock.SecondFcbPointer, comPsp.SecondFileControlBlock);
@@ -552,16 +616,33 @@ public class DosProcessManager : IDosBatchExecutionHost, ICurrentProcessNameProv
         FillEPBForLoadOnlyMode(paramBlock, loadType, comResult);
         SetupAxAndBxWithFcbValuesForExecute(loadType, comPsp);
 
+        _loadedImageRegistry.Register(new LoadedImage(imageKind, hostPath,
+            comBlock.DataBlockSegment,
+            MemoryUtils.ToPhysicalAddress(comBlock.DataBlockSegment, DosProgramSegmentPrefix.PspSize),
+            (uint)fileBytes.Length, comBlock.DataBlockSegment));
+
         return comResult;
     }
 
-    private bool TryAllocateEnvironmentBlock(ushort parentPspSegment, string hostPath, out DosMemoryControlBlock? envBlock) {
+    private bool TryAllocateEnvironmentBlock(ushort parentPspSegment, ushort environmentSegment, string hostPath, out DosMemoryControlBlock? envBlock) {
         DosProgramSegmentPrefix parentPsp = new(_memory, MemoryUtils.ToPhysicalAddress(parentPspSegment, 0));
-        ushort sourceEnvironmentSegment = parentPsp.EnvironmentTableSegment;
+        ushort sourceEnvironmentSegment = environmentSegment != 0 ? environmentSegment : parentPsp.EnvironmentTableSegment;
 
         byte[] environmentBlock;
         if (sourceEnvironmentSegment != 0) {
-            environmentBlock = CreateEnvironmentBlockFromParent(sourceEnvironmentSegment, hostPath);
+            byte[]? copiedEnvironment = CreateEnvironmentBlockFromParent(sourceEnvironmentSegment, hostPath);
+            if (copiedEnvironment is null && environmentSegment == 0) {
+                // The parent's own environment keeps the historical fallback to default variables.
+                copiedEnvironment = CreateEnvironmentBlock(hostPath);
+            }
+
+            if (copiedEnvironment is null) {
+                // An explicit environment that cannot be copied fails the EXEC instead of being replaced by defaults.
+                envBlock = null;
+                return false;
+            }
+
+            environmentBlock = copiedEnvironment;
         } else {
             environmentBlock = CreateEnvironmentBlock(hostPath);
         }
@@ -605,6 +686,14 @@ public class DosProcessManager : IDosBatchExecutionHost, ICurrentProcessNameProv
         }
     }
 
+    private void SaveParentStack(ushort parentPspSegment, ushort childPspSegment, ushort parentSS, ushort parentReservedSP) {
+        if (parentPspSegment != CommandComSegment) {
+            _execOwnedParentSegments[childPspSegment] = (_state.DS, _state.ES);
+        }
+        DosProgramSegmentPrefix parentPsp = new(_memory, MemoryUtils.ToPhysicalAddress(parentPspSegment, 0));
+        parentPsp.StackPointer = new SegmentedAddress(parentSS, parentReservedSP);
+    }
+
     private static void FillEPBForLoadOnlyMode(DosExecParameterBlock paramBlock, DosExecLoadType loadType, DosExecResult execResult) {
         if (loadType == DosExecLoadType.LoadOnly) {
             paramBlock.InitialCS = execResult.InitialCS;
@@ -642,6 +731,9 @@ public class DosProcessManager : IDosBatchExecutionHost, ICurrentProcessNameProv
         // This matches FreeDOS behavior
         LoadExeFileInMemoryAndApplyRelocations(exeFile, loadSegment, relocationFactor);
 
+        _loadedImageRegistry.Register(new LoadedImage(LoadedImageKind.DosOverlay, hostPath,
+            loadSegment, MemoryUtils.ToPhysicalAddress(loadSegment, 0), exeFile.ProgramSize));
+
         // For overlays, DOS doesn't return anything in the parameter block
         // Just return success with AX=0 and DX=0
         return DosExecResult.SuccessLoadOverlay();
@@ -655,7 +747,12 @@ public class DosProcessManager : IDosBatchExecutionHost, ICurrentProcessNameProv
     public void TerminateProcess(byte exitCode, DosTerminationType terminationType) {
         // Store the return code for parent to retrieve via INT 21h AH=4Dh
         // Format: AH = termination type, AL = exit code
-        LastChildReturnCode = (ushort)(((ushort)terminationType << 8) | exitCode);
+        byte returnedExitCode = exitCode;
+        if (_nextTerminationExitCode is byte nextTerminationExitCode) {
+            returnedExitCode = nextTerminationExitCode;
+            _nextTerminationExitCode = null;
+        }
+        LastChildReturnCode = (ushort)(((ushort)terminationType << 8) | returnedExitCode);
 
         ushort currentPspSegment = _sda.CurrentProgramSegmentPrefix;
         DosProgramSegmentPrefix currentPsp = GetCurrentPsp();
@@ -713,17 +810,21 @@ public class DosProcessManager : IDosBatchExecutionHost, ICurrentProcessNameProv
         SegmentedAddress parentStackPtr = parentPsp.StackPointer;
         _state.SS = parentStackPtr.Segment;
         _state.SP = parentStackPtr.Offset;
+        if (_execOwnedParentSegments.Remove(currentPspSegment, out (ushort Ds, ushort Es) parentSegments)) {
+            _state.DS = parentSegments.Ds;
+            _state.ES = parentSegments.Es;
+        } else {
+            _state.DS = parentPspSegment;
+            _state.ES = parentPspSegment;
+        }
         // Patch the iregs frame with child's TerminateAddress (INT 22h vector).
         _stack.Poke16(0, terminateAddr.Offset);
         _stack.Poke16(2, terminateAddr.Segment);
 
         if (_loggerService.IsEnabled(LogLevel.Information)) {
-            _loggerService.LogInformation("TERMINATE: restored parent context SS:SP={0:X4}:{1:X4}, return CS:IP={2:X4}:{3:X4}",
-                _state.SS, _state.SP, _stack.Peek16(2), _stack.Peek16(0));
+            _loggerService.LogInformation("TERMINATE: restored parent context SS:SP={0:X4}:{1:X4}, return CS:IP={2}",
+                _state.SS, _state.SP, _stack.PeekInterruptFrameReturnAddress());
         }
-
-        _state.DS = parentPspSegment;
-        _state.ES = parentPspSegment;
 
         if (parentIsRootCommandCom) {
             _batchExecutionEngine.RestoreStandardHandlesAfterLaunch();
@@ -732,47 +833,151 @@ public class DosProcessManager : IDosBatchExecutionHost, ICurrentProcessNameProv
                 // Halt emulation; COMMAND.COM has no execution context.
                 _state.AX = (ushort)(LastChildReturnCode & 0x00FF);
                 _state.IsRunning = false;
+            } else {
+                _recordedRunFacts.RecordTerminateResume(_state.IpSegmentedAddress);
             }
         }
     }
 
     private bool ResumeBatchExecutionFromRoot() {
-        while (_batchExecutionEngine.TryContinue(LastChildReturnCode, out LaunchRequest launchRequest)) {
-            if (!_batchExecutionEngine.ApplyRedirectionForLaunch(launchRequest)) {
-                LastChildReturnCode = (ushort)(((ushort)DosTerminationType.CriticalError << 8) | (byte)DosErrorCode.PathNotFound);
-                continue;
-            }
+        bool hasLaunchRequest = _batchExecutionEngine.TryContinue(LastChildReturnCode, out LaunchRequest launchRequest);
+        if (TryLoadNextBatchProgram(hasLaunchRequest, ref launchRequest, out string? firstFailure, out int failureCount)) {
+            return true;
+        }
+        if (failureCount == MaxConsecutiveBatchLoadFailures) {
+            throw new UnrecoverableException(
+                $"The batch file was stopped after {failureCount} programs in a row could not be loaded. The first failure: {firstFailure}");
+        }
+        return false;
+    }
 
-            DosExecResult result = LoadBatchLaunchRequest(launchRequest);
+    /// <summary>
+    /// Loads the first program of the generated AUTOEXEC.BAT that DOS can load.
+    /// </summary>
+    /// <param name="launchRequest">The launch request of the loaded program.</param>
+    /// <param name="firstFailure">Why the first program that failed to load did so, or <c>null</c> when none failed.</param>
+    /// <returns><c>false</c> when no program was loaded.</returns>
+    internal bool TryLoadStartupProgram(out LaunchRequest launchRequest, out string? firstFailure) {
+        bool hasLaunchRequest = _batchExecutionEngine.TryStart(out launchRequest);
+        return TryLoadNextBatchProgram(hasLaunchRequest, ref launchRequest, out firstFailure, out _);
+    }
 
-            if (result.Success) {
+    /// <summary>
+    /// Goes on with the next batch line when a program cannot be loaded, as COMMAND.COM does.
+    /// Drops the rest of the batch file after <see cref="MaxConsecutiveBatchLoadFailures"/> failures.
+    /// </summary>
+    private bool TryLoadNextBatchProgram(bool hasLaunchRequest, ref LaunchRequest launchRequest,
+        out string? firstFailure, out int failureCount) {
+        firstFailure = null;
+        failureCount = 0;
+        while (hasLaunchRequest) {
+            string? failure = LoadBatchProgramFromRoot(launchRequest);
+            if (failure is null) {
                 return true;
             }
 
-            _batchExecutionEngine.RestoreStandardHandlesAfterLaunch();
-            LastChildReturnCode = (ushort)(((ushort)DosTerminationType.CriticalError << 8) | (byte)result.ErrorCode);
+            if (_loggerService.IsEnabled(LogLevel.Warning)) {
+                _loggerService.LogWarning("BATCH: {Failure}", failure);
+            }
+            firstFailure ??= failure;
+            failureCount++;
+            if (failureCount == MaxConsecutiveBatchLoadFailures) {
+                _batchExecutionEngine.HandleExit();
+                return false;
+            }
+            hasLaunchRequest = _batchExecutionEngine.TryContinue(LastChildReturnCode, out launchRequest);
         }
 
         return false;
     }
 
-    private DosExecResult LoadBatchLaunchRequest(LaunchRequest launchRequest) {
+    /// <returns>Why the program could not be loaded, or <c>null</c> when it was loaded.</returns>
+    private string? LoadBatchProgramFromRoot(LaunchRequest launchRequest) {
+        // COMMAND.COM searches for the program first, so a missing program does not overwrite its output file.
+        if (launchRequest is ProgramLaunchRequest program && !CanOpenProgramFile(program.ProgramName)) {
+            return FailBatchLoad(launchRequest, DosErrorCode.FileNotFound);
+        }
+
+        if (!_batchExecutionEngine.ApplyRedirectionForLaunch(launchRequest)) {
+            SetBatchLoadErrorCode(DosErrorCode.PathNotFound);
+            return $"a redirection of {DescribeLaunch(launchRequest)} could not be applied";
+        }
+
+        DosExecResult result = LoadBatchLaunchRequest(launchRequest);
+        if (result.Success) {
+            return null;
+        }
+
+        _batchExecutionEngine.RestoreStandardHandlesAfterLaunch();
+        return FailBatchLoad(launchRequest, result.ErrorCode);
+    }
+
+    private string FailBatchLoad(LaunchRequest launchRequest, DosErrorCode errorCode) {
+        SetBatchLoadErrorCode(errorCode);
+        return $"loading {DescribeLaunch(launchRequest)} failed with DOS error {errorCode}";
+    }
+
+    private void SetBatchLoadErrorCode(DosErrorCode errorCode) {
+        LastChildReturnCode = (ushort)(((ushort)DosTerminationType.CriticalError << 8) | (byte)errorCode);
+    }
+
+    private static string DescribeLaunch(LaunchRequest launchRequest) {
+        return launchRequest switch {
+            ProgramLaunchRequest program => $"{program.ProgramName} {program.CommandTail}".TrimEnd(),
+            BootLaunchRequest boot => $"the boot sector of drive {boot.DriveLetter}",
+            _ => "an internal program"
+        };
+    }
+
+    /// <summary>
+    /// Loads the program described by a launch request produced by the batch engine.
+    /// </summary>
+    /// <remarks>
+    /// Call only from the root batch pump or a managed shell callback. Managed shell callbacks have no active
+    /// interrupt frame, so this method reserves the return frame that a child termination consumes.
+    /// </remarks>
+    /// <param name="launchRequest">The launch request to load.</param>
+    /// <returns>EXEC result metadata indicating success, failure code, and entry register values.</returns>
+    internal DosExecResult LoadBatchLaunchRequest(LaunchRequest launchRequest) {
+        bool managedShellCaller = _sda.CurrentProgramSegmentPrefix != CommandComSegment;
+        SegmentedAddress callerAddress = managedShellCaller
+            ? new SegmentedAddress(_sda.CurrentProgramSegmentPrefix, InternalPrograms.StubReturnOffset)
+            : SegmentedAddress.ZERO;
+        ushort parentSP = _state.SP;
+        if (managedShellCaller && launchRequest is not BootLaunchRequest) {
+            // Managed shell callbacks have no INT frame for the child's terminating IRET to consume.
+            _stack.PushInterruptFrame(callerAddress);
+        }
+
+        DosExecResult result = LoadBatchLaunchRequestInternal(launchRequest, callerAddress);
+        if (!result.Success) {
+            _state.SP = parentSP;
+        }
+        return result;
+    }
+
+    private DosExecResult LoadBatchLaunchRequestInternal(LaunchRequest launchRequest, SegmentedAddress callerAddress) {
         if (launchRequest is BootLaunchRequest bootLaunchRequest) {
             return LoadInitialBootProgram(bootLaunchRequest.DriveLetter);
         }
 
         if (launchRequest is InternalProgramLaunchRequest internalProgramLaunchRequest) {
-            return LoadInitialProgramFromBytes(internalProgramLaunchRequest.ComProgramBytes);
+            return LoadInitialProgramFromBytes(internalProgramLaunchRequest.ComProgramBytes, callerAddress);
         }
 
         if (launchRequest is ProgramLaunchRequest programLaunchRequest) {
             DosExecParameterBlock paramBlock = new(new ByteArrayReaderWriter(new byte[DosExecParameterBlock.Size]), 0);
             return LoadInitialProgram(programLaunchRequest.ProgramName, paramBlock,
-                programLaunchRequest.CommandTail, paramBlock.EnvironmentSegment);
+                programLaunchRequest.CommandTail, paramBlock.EnvironmentSegment, callerAddress);
         }
 
         return DosExecResult.Fail(DosErrorCode.FormatInvalid);
     }
+
+    /// <summary>
+    /// Gets the command tail carried in the current PSP.
+    /// </summary>
+    public string CurrentCommandTail => GetCurrentPsp().DosCommandTail.Command;
 
     /// <summary>
     /// Implements INT 21h, AH=26h by cloning the current PSP to a new segment and patching the parent pointer, DOS version fields, and INT 22h/23h/24h vectors so the child inherits the caller’s termination context.
@@ -1086,11 +1291,8 @@ public class DosProcessManager : IDosBatchExecutionHost, ICurrentProcessNameProv
 
         WriteAdditionalStringCountWord(ms);
 
-        // Get the DOS path for the program (not the host path)
-        string dosPath = _fileManager.GetDosProgramPath(programPath);
-
-        // Write the DOS path to the environment block
-        byte[] programPathBytes = Encoding.ASCII.GetBytes(dosPath);
+        // Write the resolved DOS path of the program to the environment block
+        byte[] programPathBytes = Encoding.ASCII.GetBytes(programPath);
         ms.Write(programPathBytes, 0, programPathBytes.Length);
         ms.WriteByte(0); // Null terminator for program path
 
@@ -1259,23 +1461,18 @@ public class DosProcessManager : IDosBatchExecutionHost, ICurrentProcessNameProv
         return MaximumEnvironmentScanLength;
     }
 
-    private byte[] CreateEnvironmentBlockFromParent(ushort environmentSegment, string programPath) {
+    /// <summary>
+    /// Copies the source environment variables up to and including the double null terminator,
+    /// or returns null when no terminator is found within the scan bound.
+    /// </summary>
+    private byte[]? CreateEnvironmentBlockFromParent(ushort environmentSegment, string programPath) {
         using MemoryStream ms = new();
 
         uint environmentBaseAddress = MemoryUtils.ToPhysicalAddress(environmentSegment, 0);
         int offset = 0;
         bool doubleNullFound = false;
-        int maxParentBytes = MaximumEnvironmentScanLength - EnvironmentKeepFreeBytes;
 
-        // Copy the parent's environment variables up to and including the double null terminator.
         while (offset + 1 < MaximumEnvironmentScanLength) {
-            if (offset >= maxParentBytes) {
-                if (_loggerService.IsEnabled(LogLevel.Warning)) {
-                    _loggerService.LogWarning("Environment block exceeded {Max} bytes, rebuilding from defaults.", maxParentBytes);
-                }
-                return CreateEnvironmentBlock(programPath);
-            }
-
             byte current = _memory.UInt8[environmentBaseAddress + (uint)offset];
             byte next = _memory.UInt8[environmentBaseAddress + (uint)(offset + 1)];
 
@@ -1290,13 +1487,12 @@ public class DosProcessManager : IDosBatchExecutionHost, ICurrentProcessNameProv
         }
 
         if (!doubleNullFound) {
-            return CreateEnvironmentBlock(programPath);
+            return null;
         }
 
         WriteAdditionalStringCountWord(ms);
 
-        string dosPath = _fileManager.GetDosProgramPath(programPath);
-        byte[] programPathBytes = Encoding.ASCII.GetBytes(dosPath);
+        byte[] programPathBytes = Encoding.ASCII.GetBytes(programPath);
         ms.Write(programPathBytes, 0, programPathBytes.Length);
         ms.WriteByte(0);
 

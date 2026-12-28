@@ -219,6 +219,83 @@ public class DosMemoryManagerTests {
     }
 
     /// <summary>
+    /// Ensures that freeing an environment block coalesces it with the free fragments that follow it
+    /// inside the unlinked upper-memory chain, so the largest allocatable block does not shrink.
+    /// </summary>
+    [Fact]
+    public void FreeEnvironmentBlockCoalescesFragmentInUnlinkedUmbChain() {
+        // Arrange: a high-memory strategy serves allocations from the unlinked UMB chain first
+        DosMemoryManager upperMemoryManager = new(_memory, _initialPspSegment, _loggerService,
+            _dosSysVars, true, false);
+        upperMemoryManager.AllocationStrategy = DosMemoryAllocationStrategy.FirstFitHighThenLow;
+
+        // Exhaust conventional memory so the only free memory left is the unlinked UMB chain
+        DosMemoryControlBlock conventionalBlock = upperMemoryManager.FindLargestFree();
+        upperMemoryManager.AllocateMemoryBlock(conventionalBlock.Size).Should().NotBeNull();
+        ushort largestFreeBefore = upperMemoryManager.FindLargestFreeSizeForAllocation();
+        largestFreeBefore.Should().Be(0x1FFF);
+
+        // Act: an environment allocation splits the free UMB block, then the block is freed
+        DosMemoryControlBlock environmentBlock = upperMemoryManager.AllocateMemoryBlock(0x400)
+            ?? throw new InvalidOperationException("Unable to allocate environment block.");
+        environmentBlock.DataBlockSegment.Should().Be(0xD001);
+        bool freed = upperMemoryManager.FreeEnvironmentBlock(environmentBlock.DataBlockSegment, _initialPspSegment);
+
+        // Assert
+        freed.Should().BeTrue();
+        upperMemoryManager.FindLargestFreeSizeForAllocation().Should().Be(largestFreeBefore);
+    }
+
+    /// <summary>
+    /// Ensures that freeing an environment block allocated with a last-fit strategy coalesces it
+    /// with the free fragment that precedes it, so the largest allocatable block does not shrink.
+    /// </summary>
+    [Fact]
+    public void FreeEnvironmentBlockCoalescesFreePredecessorFragment() {
+        // Arrange: a last-fit strategy carves allocations from the end of a free block
+        DosMemoryManager upperMemoryManager = new(_memory, _initialPspSegment, _loggerService,
+            _dosSysVars, true, false);
+        upperMemoryManager.AllocationStrategy = DosMemoryAllocationStrategy.LastFitHighOnlyNoFallback;
+
+        ushort largestFreeBefore = upperMemoryManager.FindLargestFreeSizeForAllocation();
+        largestFreeBefore.Should().Be(0x1FFF);
+
+        // Act: an environment allocation splits the free UMB block from the end, then the block is freed
+        DosMemoryControlBlock environmentBlock = upperMemoryManager.AllocateMemoryBlock(0x400)
+            ?? throw new InvalidOperationException("Unable to allocate environment block.");
+        bool freed = upperMemoryManager.FreeEnvironmentBlock(environmentBlock.DataBlockSegment, _initialPspSegment);
+
+        // Assert
+        freed.Should().BeTrue();
+        upperMemoryManager.FindLargestFreeSizeForAllocation().Should().Be(largestFreeBefore);
+    }
+
+    /// <summary>
+    /// Ensures that freeing an environment block does not hang when the MCB that precedes the block
+    /// in the chain is corrupted (type 'M' with a fake 0xFFFF size), which makes the chain link
+    /// point back to the same block.
+    /// </summary>
+    [Fact]
+    public void FreeEnvironmentBlockStopsScanOnCorruptedPredecessorMcb() {
+        // Arrange: two allocated blocks; corrupt the MCB before the first one so its size is the
+        // fake 0xFFFF marker used for unlinked MCBs and its successor link loops on itself.
+        DosMemoryControlBlock firstBlock = _memoryManager.AllocateMemoryBlock(0x100)
+            ?? throw new InvalidOperationException("Unable to allocate the first block.");
+        DosMemoryControlBlock secondBlock = _memoryManager.AllocateMemoryBlock(0x100)
+            ?? throw new InvalidOperationException("Unable to allocate the second block.");
+        DosMemoryControlBlock corruptedMcb = new(_memory,
+            MemoryUtils.ToPhysicalAddress((ushort)(firstBlock.DataBlockSegment - 1), 0));
+        corruptedMcb.TypeField = 0x4D;
+        corruptedMcb.Size = 0xFFFF;
+
+        // Act
+        bool freed = _memoryManager.FreeEnvironmentBlock(secondBlock.DataBlockSegment, _initialPspSegment);
+
+        // Assert: the free succeeds without scanning the corrupted link forever.
+        freed.Should().BeTrue();
+    }
+
+    /// <summary>
     /// Ensures that the memory manager can allocate the first block of memory after it has been
     /// initialized.
     /// </summary>

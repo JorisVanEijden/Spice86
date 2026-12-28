@@ -1,4 +1,5 @@
 namespace Spice86.Tests.Emulator.Devices.ExternalInput;
+using Microsoft.Extensions.Logging.Abstractions;
 
 using FluentAssertions;
 
@@ -55,7 +56,7 @@ public sealed class FloppyDiskControllerTests {
         fixture.Memory.UInt8[0x2002].Should().Be(0xBE);
         fixture.Memory.UInt8[0x2003].Should().Be(0xEF);
         fixture.DualPic.IrqCheck.Should().BeTrue();
-        fixture.DualPic.ComputeVectorNumber().Should().Be(0x0E);
+        (fixture.DualPic.ComputeVectorNumber()?.VectorNumber).Should().Be(0x0E);
     }
 
     [Fact]
@@ -88,7 +89,7 @@ public sealed class FloppyDiskControllerTests {
         readResult.Status.Should().Be(FloppyAccessStatus.Success);
         sectorBytes.Should().Equal(0x12, 0x34, 0x56, 0x78);
         fixture.DualPic.IrqCheck.Should().BeTrue();
-        fixture.DualPic.ComputeVectorNumber().Should().Be(0x0E);
+        (fixture.DualPic.ComputeVectorNumber()?.VectorNumber).Should().Be(0x0E);
     }
 
     [Fact]
@@ -134,7 +135,7 @@ public sealed class FloppyDiskControllerTests {
             IDriveActivityNotifier activityNotifier = Substitute.For<IDriveActivityNotifier>();
             DmaChannel channel2 = DmaBus.GetChannel(2)
                 ?? throw new InvalidOperationException("DMA channel 2 unavailable for floppy controller test.");
-            CyclesClock clock = new(State, 1000, null, DateTimeOffset.UnixEpoch);
+            CyclesClock clock = new(State, 1000, null, DateTimeOffset.UnixEpoch, NullLogger.Instance);
             DeviceScheduler scheduler = new(clock, Logger, "Floppy timing test");
             FloppyDiskTimingService timingService = new(State, clock, scheduler, speed);
             FloppyDiskTransferService transferService = new(DriveManager, channel2, activityNotifier, timingService);

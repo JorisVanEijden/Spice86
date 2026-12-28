@@ -3,6 +3,7 @@ namespace Spice86.Core.Emulator.Devices.ExternalInput;
 
 
 using Spice86.Core.Emulator.CPU;
+using Spice86.Core.Emulator.Devices;
 using Spice86.Core.Emulator.IOPorts;
 using Spice86.Shared.Interfaces;
 
@@ -25,7 +26,7 @@ using System.Runtime.CompilerServices;
 /// <summary>
 ///     Coordinates the paired PIC controllers and handles bus registration.
 /// </summary>
-public sealed partial class DualPic : DefaultIOPortHandler {
+public sealed partial class DualPic : DefaultIOPortHandler, IStatefulDevice<DualPicState> {
     /// <summary>
     ///     Identifies which controller to observe or configure.
     /// </summary>
@@ -58,6 +59,7 @@ public sealed partial class DualPic : DefaultIOPortHandler {
     private readonly IOPortDispatcher _ioPortDispatcher;
     private readonly Intel8259Pic _primaryPic;
     private readonly Intel8259Pic _secondaryPic;
+    private bool _irqCheck;
 
     /// <summary>
     ///     Initializes controller state and registers I/O handlers.
@@ -79,7 +81,10 @@ public sealed partial class DualPic : DefaultIOPortHandler {
     /// <summary>
     ///     Gets a value indicating whether any pending IRQ requires CPU attention.
     /// </summary>
-    public bool IrqCheck { get; private set; }
+    public bool IrqCheck {
+        get => _irqCheck;
+        private set => _irqCheck = value;
+    }
 
     /// <summary>
     ///     Raised when the mask state of an IRQ changes.
@@ -89,6 +94,16 @@ public sealed partial class DualPic : DefaultIOPortHandler {
     ///     masked.
     /// </remarks>
     public event Action<byte, bool>? IrqMaskChanged;
+
+    /// <summary>
+    ///     Raised before an IRQ line is lowered.
+    /// </summary>
+    public event Action<byte>? IrqDeactivated;
+
+    /// <summary>
+    ///     Raised at the end of <see cref="RestoreState" />.
+    /// </summary>
+    public event Action? StateRestored;
 
     /// <summary>
     ///     Installs all I/O handlers required to expose the PIC command and data ports.
@@ -181,32 +196,67 @@ public sealed partial class DualPic : DefaultIOPortHandler {
     }
 
     /// <summary>
-    ///     Computes the next interrupt vector if one is pending.
+    ///     Acknowledges the next interrupt request if one is pending.
     /// </summary>
-    /// <returns>The vector number, or <see langword="null" /> if none is pending.</returns>
-    public byte? ComputeVectorNumber() {
-        if (!IrqCheck) {
+    /// <remarks>
+    ///     The PIC acknowledge cycle puts the chosen request in service. It ignores delivery holds, which live in
+    ///     <c>HardwareInterruptGate</c>.
+    /// </remarks>
+    /// <returns>The IRQ line and vector number, or <see langword="null" /> if none is pending.</returns>
+    public (byte Irq, byte VectorNumber)? ComputeVectorNumber() {
+        if (!_irqCheck) {
             return null;
         }
 
-        byte nextIrq = _primaryPic.GetNextPendingIrq();
+        byte irq = _primaryPic.GetNextPendingIrq();
         byte? vectorNumber = null;
-        switch (nextIrq) {
+        switch (irq) {
             case NoPendingIrq:
                 IrqCheck = false;
                 return null;
             case 2:
-                vectorNumber = SecondaryStartIrq();
+                vectorNumber = SecondaryStartIrq(out irq);
                 break;
             default:
-                vectorNumber = PrimaryStartIrq(nextIrq);
+                vectorNumber = PrimaryStartIrq(irq);
                 break;
         }
 
         // Disable check variable.
         IrqCheck = false;
-        return vectorNumber;
+        if (vectorNumber is not { } vector) {
+            return null;
+        }
+
+        return (irq, vector);
     }
+
+    /// <summary>
+    ///     Finds the request the controllers would deliver now. Reads controller state and changes none of it.
+    /// </summary>
+    /// <returns>The IRQ line and vector number, or <see langword="null" /> when no request would be delivered.</returns>
+    public (byte Irq, byte VectorNumber)? PeekNextRequest() {
+        byte irq = _primaryPic.GetNextPendingIrq();
+        if (irq == NoPendingIrq) {
+            return null;
+        }
+
+        if (irq != 2) {
+            return (irq, (byte)(_primaryPic.InterruptVectorBase + irq));
+        }
+
+        byte secondaryIrq = _secondaryPic.GetNextPendingIrq();
+        if (secondaryIrq == NoPendingIrq) {
+            return null;
+        }
+
+        return ((byte)(secondaryIrq + 8), (byte)(_secondaryPic.InterruptVectorBase + secondaryIrq));
+    }
+
+    /// <summary>
+    ///     Gets the latched request lines, one bit per IRQ line from 0 to 15.
+    /// </summary>
+    public ushort RequestedLines => (ushort)(_primaryPic.InterruptRequestRegister | (_secondaryPic.InterruptRequestRegister << 8));
 
     /// <summary>
     ///     Enumerates the CPU interrupt vector numbers that the two PICs deliver for their hardware IRQ
@@ -261,6 +311,44 @@ public sealed partial class DualPic : DefaultIOPortHandler {
             pic.ShouldRotateOnAutoEoi,
             pic.IsSingleModeConfigured,
             pic.InterruptVectorBase);
+    }
+
+    /// <summary>
+    ///     Captures the complete state of both controllers and of the request signal to the CPU.
+    /// </summary>
+    /// <remarks>
+    ///     Unlike <see cref="GetPicSnapshot" />, the result holds everything <see cref="RestoreState" /> needs.
+    /// </remarks>
+    /// <returns>The state of both controllers.</returns>
+    public DualPicState CaptureState() {
+        return new DualPicState(_primaryPic.CaptureState(), _secondaryPic.CaptureState(), IrqCheck);
+    }
+
+    /// <summary>
+    ///     Puts both controllers and the request signal to the CPU back in a captured state.
+    /// </summary>
+    /// <remarks>
+    ///     Lines latched since the capture are forgotten and lines latched at capture are latched again,
+    ///     whatever the devices behind them do now. <see cref="IrqMaskChanged" /> is raised for each line whose
+    ///     mask bit differs from the one before the call.
+    /// </remarks>
+    /// <param name="state">State captured by <see cref="CaptureState" />.</param>
+    public void RestoreState(DualPicState state) {
+        int previousMasks = _primaryPic.InterruptMaskRegister | (_secondaryPic.InterruptMaskRegister << 8);
+        _primaryPic.RestoreState(state.Primary);
+        _secondaryPic.RestoreState(state.Secondary);
+        IrqCheck = state.IrqCheck;
+
+        int restoredMasks = _primaryPic.InterruptMaskRegister | (_secondaryPic.InterruptMaskRegister << 8);
+        int changedMasks = previousMasks ^ restoredMasks;
+        for (int irq = 0; changedMasks != 0 && irq <= MaxIrq; irq++) {
+            int lineBit = 1 << irq;
+            if ((changedMasks & lineBit) != 0) {
+                IrqMaskChanged?.Invoke((byte)irq, (restoredMasks & lineBit) != 0);
+            }
+        }
+
+        StateRestored?.Invoke();
     }
 
     /// <summary>
@@ -573,6 +661,7 @@ public sealed partial class DualPic : DefaultIOPortHandler {
             return;
         }
 
+        IrqDeactivated?.Invoke(irq);
         byte controllerIrq = GetEffectiveControllerIrq(irq);
         GetPicByIrq(irq).LowerIrq(controllerIrq);
     }
@@ -587,8 +676,9 @@ public sealed partial class DualPic : DefaultIOPortHandler {
     }
 
     // Select the first pending IRQ on the secondary controller and cascade it through IRQ 2.
-    private byte? SecondaryStartIrq() {
+    private byte? SecondaryStartIrq(out byte irq) {
         byte selectedIrq = _secondaryPic.GetNextPendingIrq();
+        irq = (byte)(selectedIrq + 8);
         if (selectedIrq == NoPendingIrq) {
             _loggerService.LogError("PIC {Controller}: IRQ 2 is active, but IRQ is not active on the secondary controller.",
                 nameof(PicController.Secondary));

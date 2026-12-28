@@ -8,6 +8,7 @@ using Spice86.Core.Emulator.Devices.Input.Keyboard;
 using Spice86.Core.Emulator.Function;
 using Spice86.Core.Emulator.InterruptHandlers.Bios;
 using Spice86.Core.Emulator.InterruptHandlers.Bios.Structures;
+using Spice86.Core.Emulator.InterruptHandlers.Common.Contracts;
 using Spice86.Core.Emulator.Memory;
 using Spice86.Shared.Interfaces;
 
@@ -43,6 +44,7 @@ public class BiosKeyboardInt9Handler : InterruptHandler {
     /// <param name="biosDataArea">The BIOS data area is used to update global keyboard status information.</param>
     /// <param name="stack">The CPU stack.</param>
     /// <param name="state">The CPU state.</param>
+    /// <param name="serviceCallEvents">The service call events the handler reports its service calls to.</param>
     /// <param name="functionHandlerProvider">Provides current call flow handler to peek call stack.</param>
     /// <param name="dualPic">The interrupt controller, used to eventually acknowledge IRQ1 hardware interrupt.</param>
     /// <param name="systemBiosInt15Handler">INT15H BIOS handler used for the keyboard intercept function.</param>
@@ -50,11 +52,11 @@ public class BiosKeyboardInt9Handler : InterruptHandler {
     /// <param name="biosKeyboardBuffer">The structure in emulated memory this interrupt handler writes to.</param>
     /// <param name="loggerService">The logger service implementation.</param>
     public BiosKeyboardInt9Handler(IMemory memory, BiosDataArea biosDataArea,
-        Stack stack, State state, IFunctionHandlerProvider functionHandlerProvider,
+        Stack stack, State state, ServiceCallEvents serviceCallEvents, IFunctionHandlerProvider functionHandlerProvider,
         DualPic dualPic, SystemBiosInt15Handler systemBiosInt15Handler,
         Intel8042Controller ps2Controller, BiosKeyboardBuffer biosKeyboardBuffer,
         ILogger loggerService)
-        : base(memory, functionHandlerProvider, stack, state, loggerService) {
+        : base(memory, functionHandlerProvider, stack, state, serviceCallEvents, loggerService) {
         _biosDataArea = biosDataArea;
         BiosKeyboardBuffer = biosKeyboardBuffer;
         _systemBiosInt15Handler = systemBiosInt15Handler;
@@ -71,16 +73,8 @@ public class BiosKeyboardInt9Handler : InterruptHandler {
     public override byte VectorNumber => 0x9;
 
     /// <inheritdoc />
+    [InterruptService(Memory = ServiceMemoryEffect.ReadWrite, Io = true)]
     public override void Run() {
-        // INT 16h may invoke INT 09h as a polling mechanism.
-        // Do not reprocess the controller's previous data byte when
-        // the output buffer contains no new data.
-        byte status = _ps2Controller.ReadByte(KeyboardPorts.StatusRegister);
-        if ((status & 0x01) == 0) {
-            _dualPic.AcknowledgeInterrupt(1);
-            return;
-        }
-
         // Disable keyboard first - otherwise Prince of Persia reads it before us!
         _ps2Controller.WriteByte(KeyboardPorts.Command, (byte)KeyboardCommand.DisablePortKbd);
 
@@ -99,22 +93,11 @@ public class BiosKeyboardInt9Handler : InterruptHandler {
             LoggerService.LogDebug("INT09: read scan=0x{Scan:X2} ST(after)=0x{St:X2}", scancode, stAfter);
         }
 
-        bool savedCf = State.CarryFlag;
-        byte savedAl = State.AL;
-
-        // INT 15h keyboard intercept: CF set => process, CF clear => ignore
-        State.AL = scancode;
-        _systemBiosInt15Handler.KeyboardIntercept(calledFromVm: true);
-
-        if (!State.CarryFlag) {
+        // INT 15h keyboard intercept: false => ignore
+        if (!_systemBiosInt15Handler.KeyboardIntercept(scancode)) {
             _dualPic.AcknowledgeInterrupt(1);
             return;
         }
-
-        scancode = State.AL;
-
-        State.AL = savedAl;
-        State.CarryFlag = savedCf;
 
         if (LoggerService.IsEnabled(LogLevel.Trace)) {
             LoggerService.LogTrace("INT09: process scan=0x{Scan:X2}", scancode);

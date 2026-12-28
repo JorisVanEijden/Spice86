@@ -10,6 +10,7 @@ using Spice86.Core.Emulator.LoadableFile.Bios;
 using Spice86.Core.Emulator.Memory;
 using Spice86.Core.Emulator.OperatingSystem;
 using Spice86.Shared.Emulator.Errors;
+using Spice86.Shared.Emulator.Memory;
 using Spice86.Shared.Interfaces;
 using Spice86.Shared.Utils;
 
@@ -25,6 +26,7 @@ internal sealed class ProgramBootstrapper {
     private readonly IMemory _memory;
     private readonly State _state;
     private readonly DosInt21Handler _int21Handler;
+    private readonly LoadedImageRegistry _loadedImageRegistry;
     private readonly ILogger _loggerService;
 
     public ProgramBootstrapper(
@@ -32,18 +34,21 @@ internal sealed class ProgramBootstrapper {
         IMemory memory,
         State state,
         DosInt21Handler int21Handler,
+        LoadedImageRegistry loadedImageRegistry,
         ILogger loggerService) {
         _options = options;
         _memory = memory;
         _state = state;
         _int21Handler = int21Handler;
+        _loadedImageRegistry = loadedImageRegistry;
         _loggerService = loggerService;
     }
 
     /// <summary>
     /// Selects the loader for the configured executable, loads it into memory, and validates its checksum.
     /// </summary>
-    public void LoadInitialProgram() {
+    /// <returns>Why the program could not be started, or <c>null</c> when it was loaded.</returns>
+    public string? LoadInitialProgram() {
         string? executableFileName = _options.Exe;
         ArgumentException.ThrowIfNullOrEmpty(executableFileName);
 
@@ -55,7 +60,7 @@ internal sealed class ProgramBootstrapper {
                 executableFileName, isDosProgram);
         }
 
-        ExecutableFileLoader loader = CreateLoader(isDosProgram, upperCaseExtension);
+        ExecutableFileLoader loader = CreateLoader(isDosProgram);
 
         try {
             if (_options.DosRuntimeState.InstallDosServices is null) {
@@ -70,15 +75,13 @@ internal sealed class ProgramBootstrapper {
         } catch (IOException e) {
             throw new UnrecoverableException($"Failed to read file {executableFileName}", e);
         }
+        _loadedImageRegistry.ProgramEntryPoint = _state.IpSegmentedAddress;
+        return loader.StartError;
     }
 
-    private ExecutableFileLoader CreateLoader(bool isDosProgram, string upperCaseExtension) {
+    private ExecutableFileLoader CreateLoader(bool isDosProgram) {
         if (!isDosProgram) {
-            return new BiosLoader(_memory, _state, _loggerService);
-        }
-
-        if (upperCaseExtension == ".BAT") {
-            return new DosBatchProgramLoader(_options, _memory, _state, _int21Handler, _loggerService);
+            return new BiosLoader(_memory, _state, _loadedImageRegistry, _loggerService);
         }
 
         return new DosProgramLoader(_options, _memory, _state, _int21Handler, _loggerService);

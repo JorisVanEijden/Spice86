@@ -21,7 +21,7 @@ public class HotPathBreakpointTests {
         uint expectedPhysicalAddress = MemoryUtils.ToPhysicalAddress(segment, movBxAxOffset);
 
         using Spice86DependencyInjection spice86DependencyInjection = new Spice86Creator(
-            "externalint", maxCycles: 0xFFFFFFF, enablePit: true).Create();
+            "externalint", maxCycles: 0xFFFFFFF).Create();
 
         Machine machine = spice86DependencyInjection.Machine;
         State state = machine.CpuState;
@@ -38,7 +38,7 @@ public class HotPathBreakpointTests {
         AddressBreakPoint breakpoint = new(
             BreakPointType.CPU_EXECUTION_ADDRESS,
             expectedPhysicalAddress,
-            bp => {
+            (bp, _) => {
                 breakpointTriggered = true;
                 capturedIpPhysicalAddress = state.IpPhysicalAddress;
                 capturedCycles = state.Cycles;
@@ -78,7 +78,7 @@ public class HotPathBreakpointTests {
         const uint shrBx1Address = 0xF002F;
 
         using Spice86DependencyInjection spice86DependencyInjection = new Spice86Creator(
-            "externalint", maxCycles: 0xFFFFFFF, enablePit: true).Create();
+            "externalint", maxCycles: 0xFFFFFFF).Create();
 
         Machine machine = spice86DependencyInjection.Machine;
         State state = machine.CpuState;
@@ -94,7 +94,7 @@ public class HotPathBreakpointTests {
         AddressBreakPoint movBxAxBreakpoint = new(
             BreakPointType.CPU_EXECUTION_ADDRESS,
             movBxAxAddress,
-            bp => {
+            (bp, _) => {
                 movBxAxHit = true;
                 capturedAxAtMovBxAx = state.AX;
 
@@ -102,7 +102,7 @@ public class HotPathBreakpointTests {
                 AddressBreakPoint shrBreakpoint = new(
                     BreakPointType.CPU_EXECUTION_ADDRESS,
                     shrBx1Address,
-                    bp2 => {
+                    (bp2, _) => {
                         shrBx1Hit = true;
                         capturedBxAtShrBx1 = state.BX;
                         pauseHandler.RequestPause("shr bx,1 breakpoint hit");
@@ -127,12 +127,68 @@ public class HotPathBreakpointTests {
     }
 
     [Fact]
+    public void IpRedirect_DuringPauseAcknowledgement_SkipsBreakpointedInstruction() {
+        // Loop: inc AX (002C) / mov BX,AX (002D) / shr BX,1 (002F) / loop (0031)
+        const uint movBxAxAddress = 0xF002D;
+        const uint shrBx1Address = 0xF002F;
+
+        using Spice86DependencyInjection spice86DependencyInjection = new Spice86Creator(
+            "externalint", maxCycles: 0xFFFFFFF).Create();
+
+        Machine machine = spice86DependencyInjection.Machine;
+        State state = machine.CpuState;
+        EmulatorBreakpointsManager breakpointsManager = machine.EmulatorBreakpointsManager;
+        ProgramExecutor programExecutor = spice86DependencyInjection.ProgramExecutor;
+        IPauseHandler pauseHandler = machine.PauseHandler;
+
+        bool movBxAxHit = false;
+        bool shrBx1Hit = false;
+        ushort capturedBxAtShrBx1 = 0;
+
+        // While the CPU is paused on mov BX,AX, redirect execution to the next instruction:
+        // the CS:IP validation after the pause must observe the redirect and skip the node.
+        void OnPaused() {
+            pauseHandler.Paused -= OnPaused;
+            state.IP = 0x002F;
+            pauseHandler.Resume();
+        }
+        pauseHandler.Paused += OnPaused;
+
+        AddressBreakPoint movBxAxBreakpoint = new(
+            BreakPointType.CPU_EXECUTION_ADDRESS,
+            movBxAxAddress,
+            (bp, _) => {
+                movBxAxHit = true;
+                pauseHandler.RequestPause("mov bx,ax breakpoint hit");
+            },
+            isRemovedOnTrigger: true);
+        breakpointsManager.ToggleBreakPoint(movBxAxBreakpoint, true);
+
+        AddressBreakPoint shrBx1Breakpoint = new(
+            BreakPointType.CPU_EXECUTION_ADDRESS,
+            shrBx1Address,
+            (bp, _) => {
+                shrBx1Hit = true;
+                capturedBxAtShrBx1 = state.BX;
+            },
+            isRemovedOnTrigger: true);
+        breakpointsManager.ToggleBreakPoint(shrBx1Breakpoint, true);
+
+        programExecutor.Run();
+
+        movBxAxHit.Should().BeTrue("the breakpoint on mov bx,ax should fire");
+        shrBx1Hit.Should().BeTrue("execution must continue at the redirected address");
+        capturedBxAtShrBx1.Should().Be(0,
+            "mov bx,ax must have been skipped, so BX is still zero when shr bx,1 executes");
+    }
+
+    [Fact]
     public void BreakpointOnFirstInstructionOfBlock_TriggersCorrectly() {
         // "inc ax" at F000:002C is the first instruction of the loop block
         const uint incAxAddress = 0xF002C;
 
         using Spice86DependencyInjection spice86DependencyInjection = new Spice86Creator(
-            "externalint", maxCycles: 0xFFFFFFF, enablePit: true).Create();
+            "externalint", maxCycles: 0xFFFFFFF).Create();
 
         Machine machine = spice86DependencyInjection.Machine;
         State state = machine.CpuState;
@@ -146,7 +202,7 @@ public class HotPathBreakpointTests {
         AddressBreakPoint breakpoint = new(
             BreakPointType.CPU_EXECUTION_ADDRESS,
             incAxAddress,
-            bp => {
+            (bp, _) => {
                 breakpointFired = true;
                 capturedAddress = state.IpPhysicalAddress;
                 pauseHandler.RequestPause("inc ax breakpoint hit");
@@ -167,7 +223,7 @@ public class HotPathBreakpointTests {
     public void CycleBreakpoint_DuringHotPathExecution_TriggersAtExpectedCycle() {
         const long targetCycle = 100;
         using Spice86DependencyInjection spice86DependencyInjection = new Spice86Creator(
-            "externalint", maxCycles: 0xFFFFFFF, enablePit: true).Create();
+            "externalint", maxCycles: 0xFFFFFFF).Create();
 
         Machine machine = spice86DependencyInjection.Machine;
         State state = machine.CpuState;
@@ -181,7 +237,7 @@ public class HotPathBreakpointTests {
         AddressBreakPoint breakpoint = new(
             BreakPointType.CPU_CYCLES,
             targetCycle,
-            bp => {
+            (bp, _) => {
                 breakpointTriggered = true;
                 capturedCycles = state.Cycles;
                 pauseHandler.RequestPause("Cycle breakpoint hit");
@@ -195,5 +251,31 @@ public class HotPathBreakpointTests {
 
         breakpointTriggered.Should().BeTrue("the cycle breakpoint should fire during hot-path execution");
         capturedCycles.Should().Be(targetCycle, "the cycle count should match the breakpoint target");
+    }
+
+    [Fact]
+    public void MemoryWatchpoint_DuringTerminatingInstruction_PauseIsAcknowledgedBeforeExit() {
+        using Spice86DependencyInjection di = new Spice86Creator("externalint", maxCycles: 0xFFFFFFF).Create();
+
+        Machine machine = di.Machine;
+        bool acknowledged = false;
+        machine.PauseHandler.Paused += () => {
+            acknowledged = true;
+            machine.PauseHandler.Resume();
+        };
+
+        UnconditionalBreakPoint breakpoint = new(
+            BreakPointType.MEMORY_WRITE,
+            (_, _) => {
+                machine.PauseHandler.RequestPause("watchpoint");
+                machine.CpuState.IsRunning = false;
+            },
+            removeOnTrigger: true);
+        machine.EmulatorBreakpointsManager.ToggleBreakPoint(breakpoint, true);
+
+        di.ProgramExecutor.Run();
+
+        acknowledged.Should().BeTrue(
+            "the execution thread must acknowledge the pause requested during the last instruction before the loop exits");
     }
 }

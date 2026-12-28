@@ -46,6 +46,9 @@ public class VgaFunctionality : IVgaFunctionality {
     }
 
     /// <inheritdoc />
+    public IConsoleOutputObserver OutputObserver { get; set; } = new NullConsoleOutputObserver();
+
+    /// <inheritdoc />
     public void WriteString(string text) {
         CursorPosition cursorPosition = GetCursorPosition(_biosDataArea.CurrentVideoPage);
         foreach (char character in text) {
@@ -140,6 +143,7 @@ public class VgaFunctionality : IVgaFunctionality {
     public void WriteCharacterAtCursor(CharacterPlusAttribute character, byte page, int count = 1) {
         CursorPosition cursorPosition = GetCursorPosition(page);
         while (count-- > 0) {
+            OutputObserver.OnCharacter(character.Character);
             cursorPosition = WriteCharacter(cursorPosition, character);
         }
     }
@@ -267,6 +271,9 @@ public class VgaFunctionality : IVgaFunctionality {
         // Enable video
         SetAttributeControllerIndex(0x20);
 
+        _videoState.SuperVgaRegisters.IsLinear256ColorMode = videoMode.IsLinear256Color;
+        _videoState.SuperVgaRegisters.WindowBank = 0;
+
         // Clear screen
         if (!flags.HasFlag(ModeFlags.NoClearMem)) {
             ClearScreen(vgaMode);
@@ -300,6 +307,19 @@ public class VgaFunctionality : IVgaFunctionality {
         SetInterruptVectorAddress(0x43, address.Segment, address.Offset);
 
         VideoModeChanged?.Invoke(this, new VideoModeChangedEventArgs(vgaMode));
+    }
+
+    /// <inheritdoc />
+    public byte GetWindowBank() => _videoState.SuperVgaRegisters.WindowBank;
+
+    /// <inheritdoc />
+    public bool TrySetWindowBank(ushort bank) {
+        int bankCount = _videoState.SuperVgaRegisters.IsLinear256ColorMode ? VideoMemory.BankCount : 1;
+        if (bank >= bankCount) {
+            return false;
+        }
+        _videoState.SuperVgaRegisters.WindowBank = (byte)bank;
+        return true;
     }
 
     /// <inheritdoc />
@@ -600,6 +620,30 @@ public class VgaFunctionality : IVgaFunctionality {
     }
 
     /// <inheritdoc />
+    public void EgaRilWriteRegister(byte register, byte value, ushort portSelection) {
+        switch (portSelection) {
+            case 0x00:
+                WriteToCrtController(GetCrtControllerPort(), register, value);
+                return;
+            case 0x08:
+                WriteToSequencer(register, value);
+                return;
+            case 0x10:
+                WriteToGraphicsController(register, value);
+                return;
+            case 0x18:
+                WriteToAttributeController(register, value);
+                return;
+            case 0x20:
+            case 0x30:
+                WriteToMiscellaneousOutput(register);
+                return;
+        }
+        // Selections 0x28 and 0x38 address the write-protected feature control register,
+        // and unknown selections have no effect, as on the real EGA BIOS.
+    }
+
+    /// <inheritdoc />
     public void SetFontBlockSpecifier(byte fontBlock) {
         WriteToSequencer(0x03, fontBlock);
     }
@@ -617,6 +661,7 @@ public class VgaFunctionality : IVgaFunctionality {
 
     /// <inheritdoc />
     public CursorPosition WriteTeletype(CursorPosition cursorPosition, CharacterPlusAttribute characterPlusAttribute) {
+        OutputObserver.OnCharacter(characterPlusAttribute.Character);
         switch (characterPlusAttribute.Character) {
             case (char)7:
                 //FIXME should beep
@@ -1093,7 +1138,7 @@ public class VgaFunctionality : IVgaFunctionality {
     }
 
     private void ReadByteOperationPlanar(GraphicsOperation operation, ushort offset) {
-        operation.Pixels = new byte[8];
+        Array.Clear(operation.Pixels);
         for (int plane = 0; plane < 4; plane++) {
             Planar4Plane(plane);
             byte data = _memory.UInt8[VgaConstants.GraphicsSegment, offset];
@@ -1210,6 +1255,10 @@ public class VgaFunctionality : IVgaFunctionality {
     }
 
     private void HandlePackedGraphicsOperation(GraphicsOperation operation) {
+        if (_videoState.SuperVgaRegisters.IsLinear256ColorMode) {
+            HandleLinear256ColorOperation(operation);
+            return;
+        }
         ushort destination = (ushort)(operation.Y * operation.LineLength + operation.X);
         switch (operation.MemoryAction) {
             default:
@@ -1227,6 +1276,59 @@ public class VgaFunctionality : IVgaFunctionality {
                 MemMoveStride(VgaConstants.GraphicsSegment, destination, source, operation.Width, operation.LineLength, operation.Height);
                 break;
         }
+    }
+
+    private void HandleLinear256ColorOperation(GraphicsOperation operation) {
+        byte programBank = GetWindowBank();
+        int destination = operation.Y * operation.LineLength + operation.X;
+        switch (operation.MemoryAction) {
+            default:
+            case MemoryAction.ReadByte:
+                ReadLinearPixels(destination, operation.Pixels.Length).CopyTo(operation.Pixels, 0);
+                break;
+            case MemoryAction.WriteByte:
+                WriteLinearPixels(destination, operation.Pixels);
+                break;
+            case MemoryAction.MemSet:
+                byte[] row = new byte[operation.Width];
+                Array.Fill(row, operation.Pixels[0]);
+                for (int line = 0; line < operation.Height; line++) {
+                    WriteLinearPixels(destination + line * operation.LineLength, row);
+                }
+                break;
+            case MemoryAction.MemMove:
+                MoveLinearPixels(destination, operation);
+                break;
+        }
+        _videoState.SuperVgaRegisters.WindowBank = programBank;
+    }
+
+    private void MoveLinearPixels(int destination, GraphicsOperation operation) {
+        int source = operation.Lines * operation.LineLength + operation.X;
+        for (int i = 0; i < operation.Height; i++) {
+            int line = source < destination ? operation.Height - 1 - i : i;
+            int lineOffset = line * operation.LineLength;
+            WriteLinearPixels(destination + lineOffset, ReadLinearPixels(source + lineOffset, operation.Width));
+        }
+    }
+
+    private byte[] ReadLinearPixels(int position, int length) {
+        byte[] pixels = new byte[length];
+        for (int i = 0; i < length; i++) {
+            pixels[i] = _memory.UInt8[SelectLinearPixel(position + i)];
+        }
+        return pixels;
+    }
+
+    private void WriteLinearPixels(int position, byte[] pixels) {
+        for (int i = 0; i < pixels.Length; i++) {
+            _memory.UInt8[SelectLinearPixel(position + i)] = pixels[i];
+        }
+    }
+
+    private uint SelectLinearPixel(int position) {
+        _videoState.SuperVgaRegisters.WindowBank = (byte)(position / VideoMemory.BankSize % VideoMemory.BankCount);
+        return MemoryUtils.ToPhysicalAddress(VgaConstants.GraphicsSegment, (ushort)position);
     }
 
     private void ReleaseFontAccess() {
@@ -1431,9 +1533,16 @@ public class VgaFunctionality : IVgaFunctionality {
             case MemoryModel.Planar:
             case MemoryModel.Packed:
             default:
-                MemSet16(vgaMode.StartSegment, 0, 0x0000, 64 * 1024);
+                ClearGraphicsBanks(vgaMode.StartSegment);
                 break;
         }
+    }
+
+    private void ClearGraphicsBanks(ushort segment) {
+        for (ushort bank = 0; TrySetWindowBank(bank); bank++) {
+            MemSet16(segment, 0, 0x0000, VideoMemory.BankSize);
+        }
+        TrySetWindowBank(0);
     }
 
     private void MemSet16(ushort segment, ushort offset, ushort value, int amount) {

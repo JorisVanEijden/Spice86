@@ -8,12 +8,14 @@ using Spice86.Core.CLI;
 using Spice86.Core.Emulator.CPU.CfgCpu.Ast;
 using Spice86.Core.Emulator.CPU.CfgCpu.Ast.Instruction;
 using Spice86.Core.Emulator.CPU.CfgCpu.Ast.Instruction.ControlFlow;
+using Spice86.Core.Emulator.CPU.CfgCpu.Ast.Value;
 using Spice86.Core.Emulator.CPU.CfgCpu.ControlFlowGraph;
 using Spice86.Shared.Utils;
 using Spice86.Core.Emulator.CPU.CfgCpu.InstructionExecutor;
 using Spice86.Core.Emulator.CPU.CfgCpu.InstructionExecutor.Expressions;
 using Spice86.Shared.Emulator.Memory;
 using Spice86.Shared.Interfaces;
+using Spice86.Core.Emulator.CPU.Registers;
 
 using System.Linq.Expressions;
 using System.Threading;
@@ -30,7 +32,7 @@ public class CfgNodeExecutionCompilerTest {
     private static CfgNodeExecutionCompiler CreateCompiler() {
         ILogger loggerService = Substitute.For<ILogger>();
         CfgNodeExecutionCompilerMonitor monitor = new(loggerService);
-        return new CfgNodeExecutionCompiler(monitor, loggerService, JitMode.InterpretedThenCompiled);
+        return new CfgNodeExecutionCompiler(monitor, loggerService, JitMode.InterpretedThenCompiled, TestJitSettings.Rewriter, TestJitSettings.GeneratorIr);
     }
 
     /// <summary>
@@ -58,7 +60,7 @@ public class CfgNodeExecutionCompilerTest {
     }
 
     private sealed class ExpressionAstNode : IVisitableAstNode {
-        private readonly Expression _expression;
+        private readonly object _expression;
 
         public ExpressionAstNode(Expression expression) {
             _expression = expression;
@@ -66,9 +68,23 @@ public class CfgNodeExecutionCompilerTest {
 
         public T Accept<T>(IAstVisitor<T> astVisitor) {
             if (astVisitor is AstExpressionBuilder) {
-                return (T)(object)_expression;
+                return (T)_expression;
             }
             throw new InvalidOperationException($"Unsupported visitor {astVisitor.GetType().Name}");
+        }
+    }
+
+    private sealed class AluCallProbeNode : IVisitableAstNode {
+        public Expression? CompiledCall { get; private set; }
+
+        public T Accept<T>(IAstVisitor<T> astVisitor) {
+            if (astVisitor is not AstExpressionBuilder builder) {
+                throw new InvalidOperationException($"Unsupported visitor {astVisitor.GetType().Name}");
+            }
+            RegisterNode ax = new(DataType.UINT16, (int)RegisterIndex.AxIndex);
+            CompiledCall = new AluCallValueNode(DataType.UINT16, AluOperation.Add, BitWidth.WORD_16, ax, ax).Accept(builder);
+            object empty = Expression.Empty();
+            return (T)empty;
         }
     }
 
@@ -83,6 +99,38 @@ public class CfgNodeExecutionCompilerTest {
 
         // After Compile, the node should have a non-null CompiledExecution (at least the interpreted one).
         node.CompiledExecution.Should().NotBeNull();
+    }
+
+    [Fact]
+    public void Compile_KeepsAluCallsWhenExpansionIsOff() {
+        // Arrange
+        AluCallProbeNode probe = new();
+        FixedAstNode node = new FixedAstNode(new SegmentedAddress(0x6000, 0), probe);
+        ILogger loggerService = Substitute.For<ILogger>();
+        using CfgNodeExecutionCompiler compiler = new(new CfgNodeExecutionCompilerMonitor(loggerService), loggerService,
+            JitMode.InterpretedOnly, new IdentityExecutionAstRewriter(), false);
+
+        // Act
+        compiler.Compile(node);
+
+        // Assert
+        probe.CompiledCall.Should().BeAssignableTo<MethodCallExpression>();
+    }
+
+    [Fact]
+    public void Compile_ExpandsAluCallsWhenExpansionIsOn() {
+        // Arrange
+        AluCallProbeNode probe = new();
+        FixedAstNode node = new FixedAstNode(new SegmentedAddress(0x6000, 0), probe);
+        ILogger loggerService = Substitute.For<ILogger>();
+        using CfgNodeExecutionCompiler compiler = new(new CfgNodeExecutionCompilerMonitor(loggerService), loggerService,
+            JitMode.InterpretedOnly, new IdentityExecutionAstRewriter(), true);
+
+        // Act
+        compiler.Compile(node);
+
+        // Assert
+        probe.CompiledCall.Should().BeAssignableTo<BlockExpression>();
     }
 
     [Fact]
@@ -113,34 +161,52 @@ public class CfgNodeExecutionCompilerTest {
         IVisitableAstNode ast1 = CreateAssignmentAst(10_000);
         IVisitableAstNode ast2 = CreateAssignmentAst(1);
         FixedAstNode node = new FixedAstNode(new SegmentedAddress(0x5000, 0), ast1);
-        // Inline monitor creation so we can observe TotalSwapped for reliable synchronisation.
+        // Inline monitor creation so we can observe QueueDepth for reliable synchronisation.
         ILogger loggerService = Substitute.For<ILogger>();
         CfgNodeExecutionCompilerMonitor monitor = new(loggerService);
-        using CfgNodeExecutionCompiler compiler = new(monitor, loggerService, JitMode.InterpretedThenCompiled);
+        using CfgNodeExecutionCompiler compiler = new(monitor, loggerService, JitMode.InterpretedThenCompiled, TestJitSettings.Rewriter, TestJitSettings.GeneratorIr);
 
         // Act: first Compile() enqueues background task for ast1.
-        compiler.Compile(node);
-        CfgNodeExecutionAction<InstructionExecutionHelper> afterFirstCompile = node.CompiledExecution;
+        CfgNodeExecutionAction<InstructionExecutionHelper> interpreted1 = compiler.Compile(node);
 
         // Immediately call Compile() again with a different AST (simulates SignatureReducer flip).
         node.SetAst(ast2);
-        compiler.Compile(node);
-        CfgNodeExecutionAction<InstructionExecutionHelper> afterSecondCompile = node.CompiledExecution;
+        CfgNodeExecutionAction<InstructionExecutionHelper> interpreted2 = compiler.Compile(node);
 
-        SpinWait.SpinUntil(() => monitor.TotalSwapped >= 1, TimeSpan.FromSeconds(30)).Should().BeTrue(
-            "the second background compilation should complete and swap the delegate within 30 seconds");
+        SpinWait.SpinUntil(() => monitor.QueueDepth == 0, TimeSpan.FromSeconds(30)).Should().BeTrue(
+            "both background compilations should finish within 30 seconds");
 
         // Assert: the final delegate must be the optimised one from the second Compile() call.
         // Use ReferenceEquals booleans rather than NotBeSameAs to avoid a FluentAssertions crash
         // when formatting compiled-expression delegates whose Method.DeclaringType is null.
-        CfgNodeExecutionAction<InstructionExecutionHelper> finalDelegate = node.CompiledExecution;
-        ReferenceEquals(finalDelegate, afterFirstCompile).Should().BeFalse(
+        ReferenceEquals(node.CompiledExecution, interpreted1).Should().BeFalse(
             "the first background compilation should not overwrite the second Compile()'s delegate");
-        ReferenceEquals(finalDelegate, afterSecondCompile).Should().BeFalse(
-            "the background compiler should have produced an optimised delegate for the second compile");
+        ReferenceEquals(node.CompiledExecution, interpreted2).Should().BeFalse(
+            "the second compilation's optimised delegate should replace its interpreted one");
 
         // The generation counter should reflect exactly 2 Compile() calls.
         node.CompilationGeneration.Should().Be(2);
+    }
+
+    [Fact]
+    public void TryReplaceCompiledExecution_RejectsWhenDelegateChanged() {
+        // Arrange: a node holding delegate a, and two replacement candidates.
+        FixedAstNode node = new FixedAstNode(new SegmentedAddress(0x5000, 0),
+            new SelectorNode(new CfgSelectorNode(0, new SegmentedAddress(0x5000, 0))));
+        CfgNodeExecutionAction<InstructionExecutionHelper> a = helper => { };
+        CfgNodeExecutionAction<InstructionExecutionHelper> b = helper => { };
+        CfgNodeExecutionAction<InstructionExecutionHelper> c = helper => { };
+        node.CompiledExecution = a;
+
+        // Act / Assert: replacing a by b succeeds because a is still current.
+        node.TryReplaceCompiledExecution(a, b).Should().BeTrue();
+        ReferenceEquals(node.CompiledExecution, b).Should().BeTrue(
+            "the replacement should be installed when the expected delegate matches");
+
+        // Act / Assert: replacing a by c fails because the current delegate is now b.
+        node.TryReplaceCompiledExecution(a, c).Should().BeFalse();
+        ReferenceEquals(node.CompiledExecution, b).Should().BeTrue(
+            "the node should keep the current delegate when the expected one does not match");
     }
 
     private static IVisitableAstNode CreateAssignmentAst(int assignmentCount) {

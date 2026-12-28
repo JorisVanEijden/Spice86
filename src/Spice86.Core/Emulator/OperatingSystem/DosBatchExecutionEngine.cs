@@ -37,7 +37,7 @@ internal sealed partial class DosBatchExecutionEngine {
     private bool _stderrRedirected;
     private bool _echoEnabled = true;
     private byte _lastExitCode;
-    private DateTime _currentDateTime;
+    private readonly DosDateTime _dosDateTime;
 
     private static readonly BatchCommandHandlers.IBatchCommandHandler[] KnownCommandHandlers = BatchCommandHandlers.CreateKnownCommandHandlers();
 
@@ -49,6 +49,7 @@ internal sealed partial class DosBatchExecutionEngine {
         IDriveActivityNotifier activityNotifier,
         IBatchDisplayCommandHandler displayCommandHandler,
         IDosBatchExecutionHost host,
+        DosDateTime dosDateTime,
         ILogger loggerService) {
         _dosFileManager = dosFileManager;
         _driveManager = driveManager;
@@ -58,8 +59,8 @@ internal sealed partial class DosBatchExecutionEngine {
         _activityNotifier = activityNotifier;
         _displayCommandHandler = displayCommandHandler;
         _host = host;
+        _dosDateTime = dosDateTime;
         _loggerService = loggerService;
-        _currentDateTime = DateTime.Now;
     }
 
     internal void ConfigureHostStartupProgram(string requestedProgramDosPath, string commandTail) {
@@ -73,11 +74,17 @@ internal sealed partial class DosBatchExecutionEngine {
         _batchFileContexts.Clear();
     }
 
+    /// <summary>
+    /// True when a batch file other than the generated AUTOEXEC.BAT ran since <see cref="TryStart"/>.
+    /// </summary>
+    internal bool HasEnteredBatchFile { get; private set; }
+
     internal bool TryStart(out LaunchRequest launchRequest) {
         if (_loggerService.IsEnabled(LogLevel.Debug)) {
             _loggerService.LogDebug("BATCH: TryStart - beginning batch execution via AUTOEXEC.BAT");
         }
         _batchFileContexts.Clear();
+        HasEnteredBatchFile = false;
         _lastExitCode = 0;
         return TryExecuteCommandLine($"CALL {AutoExecPath}", out launchRequest);
     }
@@ -217,11 +224,9 @@ internal sealed partial class DosBatchExecutionEngine {
 
         string[] pipelineSegments = Array.Empty<string>();
         bool hasPipe = ContainsPipeOutsideQuotes(commandLine);
-        if (hasPipe && !TrySplitPipelineSegments(commandLine, out pipelineSegments)) {
-            if (_loggerService.IsEnabled(LogLevel.Warning)) {
-                _loggerService.LogWarning("BATCH: Failed to split pipeline segments for: {CommandLine}", commandLine);
-            }
-            return false;
+        if (hasPipe && (!TrySplitPipelineSegments(commandLine, out pipelineSegments)
+            || !Array.TrueForAll(pipelineSegments, IsValidPipelineSegment))) {
+            return SkipInvalidLine(commandLine);
         }
 
         if (hasPipe && pipelineSegments.Length > 1) {
@@ -232,10 +237,7 @@ internal sealed partial class DosBatchExecutionEngine {
         }
 
         if (!TryParseCommandLine(commandLine, out ParsedCommandLine parsedCommandLine)) {
-            if (_loggerService.IsEnabled(LogLevel.Trace)) {
-                _loggerService.LogTrace("BATCH: TryParseCommandLine failed for: {CommandLine}", commandLine);
-            }
-            return false;
+            return SkipInvalidLine(commandLine);
         }
 
         string preprocessedLine = parsedCommandLine.CommandLineWithoutRedirection;
@@ -247,6 +249,7 @@ internal sealed partial class DosBatchExecutionEngine {
         }
 
         CommandExecutionContext commandExecutionContext = new(
+            commandLine,
             preprocessedLine,
             argumentPart,
             commandToken,
@@ -268,16 +271,11 @@ internal sealed partial class DosBatchExecutionEngine {
         }
 
         commandExecutionContext = new(
+            commandLine,
             preprocessedLine,
             argumentPart,
             resolvedToken,
             parsedCommandLine.Redirection);
-
-        if (IsBatchPath(commandExecutionContext.ResolvedCommandToken) &&
-            !DosFileExists(commandExecutionContext.ResolvedCommandToken)) {
-            _lastExitCode = 1;
-            return false;
-        }
 
         if (ResolveBatchCommandPath(commandExecutionContext.ResolvedCommandToken, out string batchCommandPath)) {
             if (_loggerService.IsEnabled(LogLevel.Debug)) {
@@ -308,6 +306,17 @@ internal sealed partial class DosBatchExecutionEngine {
         launchRequest = new ProgramLaunchRequest(commandExecutionContext.ResolvedCommandToken,
             commandExecutionContext.ArgumentPart, commandExecutionContext.Redirection);
         return true;
+    }
+
+    /// <summary>
+    /// Skips a line that COMMAND.COM rejects with a syntax error.
+    /// </summary>
+    /// <returns>False: the line launches nothing.</returns>
+    private bool SkipInvalidLine(string commandLine) {
+        if (_loggerService.IsEnabled(LogLevel.Warning)) {
+            _loggerService.LogWarning("BATCH: Skipped a line with a syntax error: {CommandLine}", commandLine);
+        }
+        return false;
     }
 
     private bool TryExecuteKnownCommand(CommandExecutionContext commandExecutionContext,

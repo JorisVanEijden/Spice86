@@ -26,7 +26,8 @@ internal sealed class GeneratorAnalysis {
     public CfgPartitionedProgram Program { get; }
     public CfgGeneratorContext Context { get; }
 
-    public static GeneratorAnalysis Build(CfgPartitionedProgram program, InstructionMnemonic mnemonic) {
+    public static GeneratorAnalysis Build(CfgPartitionedProgram program, InstructionMnemonic mnemonic,
+        GenerationPolicy policy) {
         // Reverse index: every instruction back to its owning partition, so emitters can answer
         // "same method or cross-partition?" for any edge endpoint in O(1).
         Dictionary<ICfgNode, CfgCodePartition> partitionByNode = new();
@@ -48,13 +49,11 @@ internal sealed class GeneratorAnalysis {
         // Method name = base name + the lowest entry address, so the symbol carries exactly one address.
         Dictionary<CfgCodePartition, string> methodNames = BuildMethodNames(program.Partitions, partitionBaseNames);
 
-        // Stable cs1, cs2, ... field names assigned in segment order so output is deterministic across runs.
-        Dictionary<ushort, string> segmentVariables = partitionByNode.Keys
-            .Select(node => node.Address.Segment)
-            .Distinct()
-            .OrderBy(segment => segment)
-            .Select((segment, index) => new { segment, name = $"cs{index + 1}" })
-            .ToDictionary(entry => entry.segment, entry => entry.name);
+        // Stable field names assigned in segment order so output is deterministic across runs: named
+        // fields for the BIOS and video BIOS segments, cs1, cs2, ... for everything else.
+        Dictionary<ushort, string> segmentVariables = SegmentFieldPlan
+            .BuildAll(partitionByNode.Keys.Select(node => node.Address.Segment), program.Inputs.ProgramImages)
+            .ToDictionary(field => field.Segment, field => field.FieldName);
 
         // Re-key transfers from (from,to) onto the typed CFG edges they correspond to. One transfer can
         // fan out to several typed successor edges; an empty fan-out means the recorded transfer has no
@@ -79,12 +78,10 @@ internal sealed class GeneratorAnalysis {
                 .OrderBy(entry => entry.Address.Linear)
                 .ToList());
 
-        Dictionary<SegmentedAddress, ICfgNode> blockEntryByAddress = BuildBlockEntryIndex(program);
-
         List<SignatureFieldPlan> signatureFields = BuildSignatureFields(program, mnemonic);
 
         CfgGeneratorContext context = new(program, partitionByNode, methodNames, partitionBaseNames,
-            segmentVariables, transfersByEdge, entriesByPartition, blockEntryByAddress, signatureFields);
+            segmentVariables, transfersByEdge, entriesByPartition, signatureFields, policy);
         return new GeneratorAnalysis(program, context);
     }
 
@@ -119,7 +116,8 @@ internal sealed class GeneratorAnalysis {
             .ToList();
     }
 
-    private static void CollectSignatureBytes(ICfgNode node, Dictionary<CfgInstruction, IReadOnlyList<byte?>> bytesByInstruction) {
+    private static void CollectSignatureBytes(ICfgNode node,
+        Dictionary<CfgInstruction, IReadOnlyList<byte?>> bytesByInstruction) {
         switch (node) {
             case CfgInstruction { IsSpeculative: true } speculative when speculative.Signature.SignatureValue.Count > 0:
                 AddSignatureBytes(bytesByInstruction, speculative, speculative.Signature.SignatureValue);
@@ -189,32 +187,6 @@ internal sealed class GeneratorAnalysis {
     private static SegmentedAddress PrimaryEntryAddress(CfgCodePartition partition) => PrimaryEntry(partition).Address;
 
     private static int PrimaryEntryNodeId(CfgCodePartition partition) => PrimaryEntry(partition).Node.Id;
-
-    /// <summary>
-    /// Indexes block-entry nodes by their segmented address so the emitter can resolve a statically-known
-    /// constant jump/fallthrough target that was never observed as a runtime edge but whose target block was
-    /// nonetheless discovered. Only block entries are indexed because they are the only nodes that carry an
-    /// emitted label a <c>goto</c> can target. Addresses shared by more than one block entry (self-modifying
-    /// selector variants) are left out: they are ambiguous and must stay untested rather than pick a variant.
-    /// </summary>
-    private static Dictionary<SegmentedAddress, ICfgNode> BuildBlockEntryIndex(CfgPartitionedProgram program) {
-        Dictionary<SegmentedAddress, ICfgNode> blockEntryByAddress = new();
-        HashSet<SegmentedAddress> ambiguousAddresses = [];
-        foreach (CfgCodePartition partition in program.Partitions) {
-            foreach (CfgBlock block in partition.Blocks) {
-                ICfgNode entry = block.Entry;
-                if (blockEntryByAddress.TryGetValue(entry.Address, out ICfgNode? existing) && !ReferenceEquals(existing, entry)) {
-                    ambiguousAddresses.Add(entry.Address);
-                    continue;
-                }
-                blockEntryByAddress[entry.Address] = entry;
-            }
-        }
-        foreach (SegmentedAddress ambiguous in ambiguousAddresses) {
-            blockEntryByAddress.Remove(ambiguous);
-        }
-        return blockEntryByAddress;
-    }
 
     private static IEnumerable<(ResolvedCfgEdge Edge, CfgCodePartitionTransfer Transfer)> GetTypedTransferEdges(CfgCodePartitionTransfer transfer) {
         // A transfer records only from/to nodes. To attach it to typed CFG edges we look up which successor

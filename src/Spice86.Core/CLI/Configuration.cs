@@ -33,6 +33,32 @@ public sealed class Configuration : CommandSettings {
     [CommandOption("--A20Gate")]
     public bool A20Gate { get; init; }
 
+    /// <summary>Comma list selecting what generated overrides contain: entries applied left to
+    /// right, <c>+name</c> enables and <c>-name</c> disables (no sign enables). The valid names are
+    /// the rows of <see cref="Spice86.Core.Emulator.ReverseEngineer.CfgCodeGeneration.GeneratedCodeSelection"/>:
+    /// AsmComments, AsmExact (code whose machine state equals the ASM state after every
+    /// instruction; turns DeviceOperations off and refuses it and AssumeAbandonedStackSlotsUnobserved),
+    /// InstructionProbes (each instruction reports its address before it runs), CheckBuild (a
+    /// preset for the service-call notifications, branch probes and split port accesses of a check
+    /// build; later entries may override it), BranchProbes, ServiceCallNotifications,
+    /// DeviceOperations, AssumeUnknownMemoryIsRam, AssumeAccessesStayInSegment,
+    /// AssumeAbandonedStackSlotsUnobserved and AssumeSavedSlotsWrittenOnlyByPops. An unknown name
+    /// fails parsing and lists them. Every dump writes <c>manifest.json</c> next to the sources,
+    /// whatever the selection.</summary>
+    [CommandOption("--GeneratedCode <LIST>")]
+    public string? GeneratedCode { get; init; }
+
+    /// <summary>Validates the <c>--GeneratedCode</c> list: every entry must be a valid sign and a
+    /// known name.</summary>
+    public override Spectre.Console.ValidationResult Validate() {
+        try {
+            Spice86.Core.Emulator.ReverseEngineer.CfgCodeGeneration.GeneratedCodeSelection.Resolve(GeneratedCode);
+        } catch (FormatException exception) {
+            return Spectre.Console.ValidationResult.Error(exception.Message);
+        }
+        return Spectre.Console.ValidationResult.Success();
+    }
+
     /// <summary>
     /// Gets if the program will be paused on start and stop. If <see cref="GdbPort"/> is set, the program will be paused anyway.
     /// </summary>
@@ -133,12 +159,34 @@ public sealed class Configuration : CommandSettings {
     public long? InstructionTimeScale { get; set; }
 
     /// <summary>
-    /// Optional seed for deterministic clock jitter. When set, both the cycles-driven clock and the
-    /// real-time stopwatch clock add a small, reproducible signed offset (bounded to ±0.01 ms) to
-    /// <c>ElapsedTimeMs</c>. When <c>null</c> (the default), clocks behave exactly as before.
+    /// Optional seed for a deterministic clock jitter. When set, <c>ElapsedTimeMs</c> includes an offset in
+    /// [0, 0.01] ms that depends only on the emulated time and the seed, so phase locks between devices do not
+    /// hold forever. When <c>null</c> (the default), the clock has no jitter.
     /// </summary>
     [CommandOption("--ClockJitterSeed <CLOCKJITTERSEED>")]
     public int? ClockJitterSeed { get; init; }
+
+    /// <summary>
+    /// Preset for a deterministic run at the given CPU cycles per second. Sets
+    /// <see cref="InstructionTimeScale"/> to the argument, <see cref="RenderingMode"/> to
+    /// <see cref="CLI.RenderingMode.Sync"/>, and <see cref="ClockStartTime"/> to
+    /// <see cref="CommandLineParser.ReproducibleRunClockStartTime"/> when not set.
+    /// </summary>
+    [CommandOption("--ReproducibleRun <CYCLESPERSECOND>")]
+    public long? ReproducibleRun { get; set; }
+
+    /// <summary>
+    /// Path to a recorded input JSON Lines file (<c>spice86dumpInputRecording.jsonl</c>) to replay.
+    /// </summary>
+    [CommandOption("--ReplayInput <REPLAYINPUT>")]
+    public string? ReplayInput { get; init; }
+
+    /// <summary>
+    /// Selects whether <see cref="ReplayInput"/> schedules events by CPU cycle or by emulated elapsed time.
+    /// </summary>
+    [CommandOption("--ReplayInputBy <REPLAYINPUTBY>")]
+    [DefaultValue(ReplayInputKey.Cycle)]
+    public ReplayInputKey ReplayInputBy { get; init; }
 
     /// <summary>
     /// Optional fixed start date/time for the emulated clock. Accepts any value parseable by
@@ -147,10 +195,11 @@ public sealed class Configuration : CommandSettings {
     /// from <see cref="DateTimeOffset.UtcNow"/> at launch time.
     /// </summary>
     [CommandOption("--ClockStartTime <CLOCKSTARTTIME>")]
-    public DateTimeOffset? ClockStartTime { get; init; }
+    public DateTimeOffset? ClockStartTime { get; set; }
 
     /// <summary>
-    /// The time multiplier used for speeding up or slowing down the execution of the program.
+    /// Scales emulated time: 1 is normal speed, 2 makes emulated time pass twice as fast, 0 stops
+    /// emulated time while the CPU keeps running. Negative values are rejected.
     /// </summary>
     [CommandOption("-t|--TimeMultiplier <TIMEMULTIPLIER>")]
     [DefaultValue(1D)]
@@ -160,9 +209,9 @@ public sealed class Configuration : CommandSettings {
     /// The memory segment where the program will be loaded. The DOS PSP (Program Segment Prefix) and MCB (Memory Control Block) will be created before it.
     /// </summary>
     [CommandOption("-p|--ProgramEntryPointSegment <PROGRAMENTRYPOINTSEGMENT>")]
-    [DefaultValue("0x170")]
-    public string? ProgramEntryPointSegmentString { get => null; set => ProgramEntryPointSegment = CommandLineParser.ParseHexDecBinUInt16(value ?? throw new ArgumentNullException(nameof(value))); }
-    public ushort ProgramEntryPointSegment;
+    [DefaultValue((ushort)0x170)]
+    [TypeConverter(typeof(HexDecBinUInt16Converter))]
+    public ushort ProgramEntryPointSegment { get; set; }
 
     /// <summary>
     /// The memory address where the ASM handlers for interrupts and so on are to be written. Default is F000 which is the bios segment. Not all games will be happy with this changed to something else.
@@ -338,11 +387,10 @@ public sealed class Configuration : CommandSettings {
 
     /// <summary>
     /// Selects the VGA rendering mode. Sync fires VGA events on the emulation thread for determinism;
-    /// Async fires them on the UI thread for better performance.
+    /// Async fires them on the UI thread for better performance. Null means Async.
     /// </summary>
     [CommandOption("--RenderingMode <RENDERINGMODE>")]
-    [DefaultValue(RenderingMode.Async)]
-    public RenderingMode RenderingMode { get; init; }
+    public RenderingMode? RenderingMode { get; set; }
 
     /// <summary>
     /// Controls how the JIT compiler handles instruction execution delegates.
@@ -363,6 +411,23 @@ public sealed class Configuration : CommandSettings {
     /// </summary>
     [CommandOption("--AllowIvtAddress0")]
     public bool AllowIvtAddress0 { get; init; }
+
+    /// <summary>
+    /// Controls what HLT does when interrupts are enabled.
+    /// When false (default), HLT idles the CPU until the next hardware interrupt, like real hardware.
+    /// When true, HLT always stops the emulation, which test programs use as an end marker.
+    /// HLT with interrupts disabled always stops the emulation.
+    /// </summary>
+    [CommandOption("--HltStopsEmulation")]
+    public bool HltStopsEmulation { get; set; }
+
+    /// <summary>
+    /// When true, the JIT executes each instruction's execution AST after it went through the IR round trip
+    /// the code generator uses: lifted to IR, structured back to a CPU AST, with ALU calls expanded inline.
+    /// Meant for checking that round trip; it makes each compiled instruction bigger. False by default.
+    /// </summary>
+    [CommandOption("--JitGeneratorIr")]
+    public bool JitGeneratorIr { get; init; }
 
     /// <summary>
     /// When true (default), the speculative CFG explorer is enabled: after each newly-observed

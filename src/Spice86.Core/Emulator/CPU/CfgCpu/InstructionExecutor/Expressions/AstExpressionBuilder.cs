@@ -1,6 +1,7 @@
 ﻿namespace Spice86.Core.Emulator.CPU.CfgCpu.InstructionExecutor.Expressions;
 
 using Spice86.Core.Emulator.CPU.CfgCpu.Ast;
+using Spice86.Core.Emulator.CPU.CfgCpu.Ast.Builder;
 using Spice86.Core.Emulator.CPU.CfgCpu.Ast.Instruction;
 using Spice86.Core.Emulator.CPU.CfgCpu.Ast.Instruction.ControlFlow;
 using Spice86.Core.Emulator.CPU.CfgCpu.Ast.Operations;
@@ -33,9 +34,21 @@ public class AstExpressionBuilder : IAstVisitor<Expression> {
     // Each scope is a dictionary mapping variable names to their ParameterExpressions
     private readonly Stack<Dictionary<string, ParameterExpression>> _variableScopes = new();
 
-    public AstExpressionBuilder() {
+    private readonly bool _expandInlineCalls;
+
+    /// <summary>Creates a builder that compiles ALU and stack calls as calls to the helpers.</summary>
+    public AstExpressionBuilder() : this(false) {
+    }
+
+    /// <summary>Creates a builder.</summary>
+    /// <param name="expandInlineCalls">When true, the ALU calls <see cref="AluExpansionBuilder"/> can expand
+    /// and the stack calls <see cref="StackExpansionBuilder"/> expands are compiled as that expansion instead
+    /// of a call to the helper. PushAll keeps its helper: its pending-fault ordering cannot be lowered by a
+    /// leading check node.</param>
+    public AstExpressionBuilder(bool expandInlineCalls) {
         _registerRenderer = new RegisterRenderer(AsmRenderingConfig.CreateSpice86Style());
         _allParameters = [_stateParameter, _memoryParameter];
+        _expandInlineCalls = expandInlineCalls;
     }
 
     private static Type FromDataType(DataType dataType) {
@@ -310,10 +323,21 @@ public class AstExpressionBuilder : IAstVisitor<Expression> {
         Expression value = node.Value.Accept(this);
         return ToExpression(node.UnaryOperation, value);
     }
+
+    public Expression VisitConditionalValueNode(ConditionalValueNode node) {
+        Expression condition = node.Condition.Accept(this);
+        Expression whenTrue = node.WhenTrue.Accept(this);
+        Expression whenFalse = node.WhenFalse.Accept(this);
+        return Expression.Condition(condition, whenTrue, whenFalse);
+    }
     
     public Expression VisitTypeConversionNode(TypeConversionNode node) {
         Expression value = node.Value.Accept(this);
         Type targetType = FromDataType(node.DataType);
+        if (value.Type == typeof(bool) && targetType != typeof(bool)) {
+            return Expression.Condition(value, Expression.Constant(Convert.ChangeType(1, targetType), targetType),
+                Expression.Constant(Convert.ChangeType(0, targetType), targetType));
+        }
         return Expression.Convert(value, targetType);
     }
     
@@ -348,9 +372,104 @@ public class AstExpressionBuilder : IAstVisitor<Expression> {
         return VisitConstantNode(node);
     }
 
+    public Expression VisitSetInterruptShadowNode(SetInterruptShadowNode node) {
+        return Expression.Assign(
+            Expression.Property(_stateParameter, nameof(State.InterruptShadowing)),
+            Expression.Constant(true));
+    }
+
     public Expression VisitMethodCallValueNode(MethodCallValueNode node) {
-        // Delegate to the composed MethodCallNode
-        return VisitMethodCallNode(node.CallNode);
+        if (node is AluFlagCallNode flag) {
+            return Expression.Call(typeof(AluFlags), flag.CallNode.MethodName, null,
+                flag.CallNode.Arguments.Select(argument => argument.Accept(this)).ToArray());
+        }
+        if (_expandInlineCalls && node is StackCallValueNode stackCall) {
+            return StackExpansionToExpression(StackExpansionBuilder.Expand(stackCall));
+        }
+        AluExpansion? expansion = _expandInlineCalls && node is AluCallValueNode aluCall
+            ? AluExpansionBuilder.TryExpand(aluCall) : null;
+        if (expansion is null) {
+            // Delegate to the composed MethodCallNode
+            return VisitMethodCallNode(node.CallNode);
+        }
+        return ExpansionToExpression(expansion);
+    }
+
+    private Expression StackExpansionToExpression(StackExpansion expansion) {
+        // Operands are built in the enclosing scope so that they cannot resolve to the expansion's own temps.
+        List<Expression> operandValues = expansion.Operands.Select(operand => operand.Initializer.Accept(this)).ToList();
+        Dictionary<string, ParameterExpression> expansionScope = new();
+        _variableScopes.Push(expansionScope);
+        try {
+            List<ParameterExpression> variables = RegisterVariablesInScope(
+                [.. expansion.Operands, .. expansion.Statements], expansionScope);
+            List<Expression> expressions = [];
+            for (int i = 0; i < operandValues.Count; i++) {
+                Expression value = operandValues[i];
+                if (value.Type != variables[i].Type) {
+                    value = Expression.Convert(value, variables[i].Type);
+                }
+                expressions.Add(Expression.Assign(variables[i], value));
+            }
+            foreach (IVisitableAstNode statement in expansion.Statements) {
+                expressions.Add(statement.Accept(this));
+            }
+            if (expansion.Result is { } result) {
+                expressions.Add(result.Reference.Accept(this));
+            } else {
+                expressions.Add(Expression.Empty());
+            }
+            return Expression.Block(variables, expressions);
+        } finally {
+            _variableScopes.Pop();
+        }
+    }
+
+    /// <summary>Lowers the check to one MMU access check per slot: the slot offsets descend from
+    /// <see cref="StackRangeCheckNode.Offset"/> for a push range and ascend for a pop range.</summary>
+    public Expression VisitStackRangeCheckNode(StackRangeCheckNode node) {
+        PropertyInfo mmuProperty = EnsureNonNull(typeof(Memory).GetProperty(nameof(Memory.Mmu)));
+        Expression mmu = Expression.Property(_memoryParameter, mmuProperty);
+        MethodInfo checkAccess = EnsureNonNull(typeof(IMmu).GetMethod(nameof(IMmu.CheckAccess)));
+        Expression segment = new SegmentRegisterNode((int)SegmentRegisterIndex.SsIndex).Accept(this);
+        if (segment.Type != typeof(ushort)) {
+            segment = Expression.Convert(segment, typeof(ushort));
+        }
+        Expression baseOffset = Expression.Convert(node.Offset.Accept(this), typeof(int));
+        List<Expression> checks = [];
+        for (int i = 0; i < node.Count; i++) {
+            int displacement = node.Direction == StackRangeDirection.Push ? -(i + 1) : i;
+            Expression offset = Expression.Convert(
+                Expression.Convert(Expression.Add(baseOffset,
+                    Expression.Constant(displacement * node.SizeBytes)), typeof(ushort)), typeof(uint));
+            checks.Add(Expression.Call(mmu, checkAccess, segment, offset,
+                Expression.Constant((uint)node.SizeBytes), Expression.Constant(SegmentAccessKind.Stack)));
+        }
+        return Expression.Block(checks);
+    }
+
+    private BlockExpression ExpansionToExpression(AluExpansion expansion) {
+        // Operands are built in the enclosing scope so that they cannot resolve to the expansion's own temps.
+        List<Expression> operandValues = expansion.Operands.Select(operand => operand.Initializer.Accept(this)).ToList();
+        Dictionary<string, ParameterExpression> expansionScope = new();
+        _variableScopes.Push(expansionScope);
+        try {
+            List<ParameterExpression> variables = RegisterVariablesInScope([.. expansion.Operands, expansion.Result], expansionScope);
+            List<Expression> expressions = [];
+            for (int i = 0; i < operandValues.Count; i++) {
+                Expression value = operandValues[i];
+                if (value.Type != variables[i].Type) {
+                    value = Expression.Convert(value, variables[i].Type);
+                }
+                expressions.Add(Expression.Assign(variables[i], value));
+            }
+            expressions.Add(expansion.Result.Accept(this));
+            expressions.AddRange(expansion.FlagAssignments.Select(assignment => assignment.ToAssignment().Accept(this)));
+            expressions.Add(variables[^1]);
+            return Expression.Block(variables, expressions);
+        } finally {
+            _variableScopes.Pop();
+        }
     }
 
     public Expression<Action<State, Memory>> ToAction(Expression expression) {
@@ -401,6 +520,12 @@ public class AstExpressionBuilder : IAstVisitor<Expression> {
     }
 
     public Expression VisitMethodCallNode(MethodCallNode node) {
+        // PushAll stays on the helper: the pre-check must record a pending fault the stores run
+        // before, and a leading check node cannot defer its throw past them.
+        if (_expandInlineCalls && node is StackCallNode stackCall
+            && stackCall.Operation != StackOperation.PushAll) {
+            return StackExpansionToExpression(StackExpansionBuilder.Expand(stackCall));
+        }
         // Get the target object (helper or helper.PropertyPath)
         Expression target;
         Type targetType;
@@ -423,10 +548,14 @@ public class AstExpressionBuilder : IAstVisitor<Expression> {
             .Select(arg => arg.Accept(this))
             .ToArray();
 
-        if (argumentExpressions.Length == 0) {
-            PropertyInfo? targetProperty = targetType.GetProperty(node.MethodName, BindingFlags.Public | BindingFlags.Instance);
-            if (targetProperty != null) {
-                return Expression.Property(target, targetProperty);
+        if (node.Arguments.Count == 0) {
+            bool hasNoArgumentMethod = targetType.GetMethods(BindingFlags.Public | BindingFlags.Instance)
+                .Any(m => m.Name == node.MethodName && m.GetParameters().Length == 0);
+            if (!hasNoArgumentMethod) {
+                PropertyInfo? property = targetType.GetProperty(node.MethodName, BindingFlags.Public | BindingFlags.Instance);
+                if (property != null) {
+                    return Expression.Property(target, property);
+                }
             }
         }
 
@@ -740,6 +869,23 @@ public class AstExpressionBuilder : IAstVisitor<Expression> {
             ),
             breakLabel
         );
+    }
+
+    public Expression VisitWhileWithExitNode(WhileWithExitNode node) {
+        Expression condition = node.Condition.Accept(this);
+        Expression exitCondition = node.ExitCondition.Accept(this);
+        if (condition.Type != typeof(bool) || exitCondition.Type != typeof(bool)) {
+            throw new InvalidOperationException(
+                $"While-with-exit conditions must be boolean, got {condition.Type.Name} and {exitCondition.Type.Name}");
+        }
+        Expression body = node.Body.Accept(this);
+        LabelTarget breakLabel = Expression.Label();
+        return Expression.Loop(
+            Expression.Block(
+                Expression.IfThen(Expression.Not(condition), Expression.Break(breakLabel)),
+                body,
+                Expression.IfThen(exitCondition, Expression.Break(breakLabel))),
+            breakLabel);
     }
 
     private List<ParameterExpression> RegisterVariablesInScope(

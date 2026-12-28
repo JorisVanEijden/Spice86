@@ -38,7 +38,7 @@ internal sealed partial class DosBatchExecutionEngine {
             return DosFileExists(commandToken);
         }
 
-        if (commandToken.Contains('*') || commandToken.Contains('?') || Path.HasExtension(commandToken)) {
+        if (commandToken.Contains('*') || commandToken.Contains('?') || Path.HasExtension(GetFileNameFromDosPath(commandToken))) {
             return false;
         }
 
@@ -76,7 +76,7 @@ internal sealed partial class DosBatchExecutionEngine {
 
     private string ResolveCommandTokenForCurrentBatchContext(string commandToken) {
         if (!IsRelativeCommandToken(commandToken)) {
-            if (!Path.HasExtension(commandToken)) {
+            if (!Path.HasExtension(GetFileNameFromDosPath(commandToken))) {
                 string? resolvedNonRelative = ResolveExecutablePath(commandToken);
                 if (resolvedNonRelative != null) {
                     return resolvedNonRelative;
@@ -84,6 +84,11 @@ internal sealed partial class DosBatchExecutionEngine {
             }
 
             return commandToken;
+        }
+
+        string? resolvedInCurrentDirectory = ResolveExecutablePath(commandToken);
+        if (resolvedInCurrentDirectory != null) {
+            return _driveManager.GetFullDosPathIncludingRoot(resolvedInCurrentDirectory) ?? resolvedInCurrentDirectory;
         }
 
         if (_batchFileContexts.Count > 0) {
@@ -137,8 +142,8 @@ internal sealed partial class DosBatchExecutionEngine {
     }
 
     private string? ResolveExecutablePath(string candidatePrefix) {
-        if (DosFileExists(candidatePrefix)) {
-            return candidatePrefix;
+        if (Path.HasExtension(GetFileNameFromDosPath(candidatePrefix))) {
+            return DosFileExists(candidatePrefix) ? candidatePrefix : null;
         }
 
         string[] extensions = [".COM", ".EXE", ".BAT"];
@@ -147,6 +152,12 @@ internal sealed partial class DosBatchExecutionEngine {
             if (DosFileExists(candidate)) {
                 return candidate;
             }
+        }
+
+        // A directory named like the command is not an executable match: the resolution must
+        // fall through to the next search step (batch directory, then PATH).
+        if (DosFileExists(candidatePrefix) && !IsDosDirectory(candidatePrefix)) {
+            return candidatePrefix;
         }
 
         return null;

@@ -3,12 +3,32 @@
 using Microsoft.Extensions.Logging;
 
 using Spice86.Core.Emulator.CPU;
+using Spice86.Core.Emulator.CPU.CfgCpu.Ast;
 using Spice86.Core.Emulator.CPU.CfgCpu.ParsedInstruction;
 using Spice86.Core.Emulator.CPU.Exceptions;
+using Spice86.Core.Emulator.CPU.InterruptDelivery;
+using Spice86.Core.Emulator.Devices.Cmos;
+using Spice86.Core.Emulator.Devices.DirectMemoryAccess;
 using Spice86.Core.Emulator.Devices.ExternalInput;
+using Spice86.Core.Emulator.Devices.Input.Joystick;
+using Spice86.Core.Emulator.Devices.Input.Keyboard;
+using Spice86.Core.Emulator.Devices.Sound;
+using Spice86.Core.Emulator.Devices.Sound.Blaster;
+using Spice86.Core.Emulator.Devices.Sound.Midi;
 using Spice86.Core.Emulator.Devices.Timer;
+using Spice86.Core.Emulator.Devices.Video;
 using Spice86.Core.Emulator.Function;
+using Spice86.Core.Emulator.InterruptHandlers;
+using Spice86.Core.Emulator.InterruptHandlers.Bios;
 using Spice86.Core.Emulator.InterruptHandlers.Common.Callback;
+using Spice86.Core.Emulator.InterruptHandlers.Common.Contracts;
+using Spice86.Core.Emulator.InterruptHandlers.Dos;
+using Spice86.Core.Emulator.InterruptHandlers.Dos.Ems;
+using Spice86.Core.Emulator.InterruptHandlers.Input.Keyboard;
+using Spice86.Core.Emulator.InterruptHandlers.Input.Mouse;
+using Spice86.Core.Emulator.InterruptHandlers.SystemClock;
+using Spice86.Core.Emulator.InterruptHandlers.Timer;
+using Spice86.Core.Emulator.InterruptHandlers.VGA;
 using Spice86.Core.Emulator.Memory;
 using Spice86.Core.Emulator.Memory.Indexer;
 using Spice86.Core.Emulator.ReverseEngineer;
@@ -22,6 +42,7 @@ using Spice86.Shared.Utils;
 
 using System.Collections.Immutable;
 using System.Linq;
+using System.Numerics;
 
 /// <summary>
 /// Provides a set of properties and methods to facilitate the creation of C# overrides of machine code.
@@ -31,6 +52,8 @@ public class CSharpOverrideHelper {
     /// The two programmable interrupt controllers.
     /// </summary>
     protected readonly DualPic _dualPic;
+
+    private readonly HardwareInterruptGate _interruptGate;
 
     /// <summary>
     /// The class that stores callback instructions definitions.
@@ -63,6 +86,11 @@ public class CSharpOverrideHelper {
     public Machine Machine { get; }
 
     private readonly InterruptVectorTable _interruptVectorTable;
+
+    private readonly TypedCallRunner _typedCalls;
+    private readonly ServiceCallRunner _serviceCalls;
+    private readonly GeneratedCallRunner _generatedCalls;
+    private readonly DosChildProcessRunner _dosChildProcesses;
 
     /// <summary>
     /// The memory bus of the IBM PC.
@@ -103,6 +131,37 @@ public class CSharpOverrideHelper {
     /// Gets the signed 32-bit indexer of the memory bus.
     /// </summary>
     public Int32Indexer Int32 => Memory.Int32;
+
+    /// <summary>
+    /// Gets the SS-relative 8-bit indexer of the memory bus: stack accesses, so a segment-limit
+    /// fault raises #SS like the CPU's own SS-relative access.
+    /// </summary>
+    public SsIndexer<byte> SsUInt8 { get; }
+
+    /// <summary>
+    /// Gets the SS-relative 16-bit indexer of the memory bus, a stack access.
+    /// </summary>
+    public SsIndexer<ushort> SsUInt16 { get; }
+
+    /// <summary>
+    /// Gets the SS-relative 32-bit indexer of the memory bus, a stack access.
+    /// </summary>
+    public SsIndexer<uint> SsUInt32 { get; }
+
+    /// <summary>
+    /// Gets the SS-relative signed 8-bit indexer of the memory bus, a stack access.
+    /// </summary>
+    public SsIndexer<sbyte> SsInt8 { get; }
+
+    /// <summary>
+    /// Gets the SS-relative signed 16-bit indexer of the memory bus, a stack access.
+    /// </summary>
+    public SsIndexer<short> SsInt16 { get; }
+
+    /// <summary>
+    /// Gets the SS-relative signed 32-bit indexer of the memory bus, a stack access.
+    /// </summary>
+    public SsIndexer<int> SsInt32 { get; }
 
     /// <summary>
     /// Gets the 16-bit segmented address indexer of the memory bus.
@@ -340,6 +399,18 @@ public class CSharpOverrideHelper {
     public bool ZeroFlag { get => State.ZeroFlag; set => State.ZeroFlag = value; }
 
     /// <summary>
+    /// Sets the six status flags at once, the flag result of one operation.
+    /// </summary>
+    public void SetStatusFlags(bool carry, bool parity, bool auxiliary, bool zero, bool sign, bool overflow) {
+        CarryFlag = carry;
+        ParityFlag = parity;
+        AuxiliaryFlag = auxiliary;
+        ZeroFlag = zero;
+        SignFlag = sign;
+        OverflowFlag = overflow;
+    }
+
+    /// <summary>
     /// Gets or sets the value of the flags register (32 bit value).
     /// </summary>
     public uint FlagRegister { get => State.Flags.FlagRegister; set => State.Flags.FlagRegister = value; }
@@ -377,6 +448,96 @@ public class CSharpOverrideHelper {
     public ReturnOperationsHelper ReturnOperationsHelper { get; }
 
     /// <summary>
+    /// Typed wrappers for the VGA I/O ports.
+    /// </summary>
+    protected VgaPorts VgaPorts { get; }
+
+    /// <summary>
+    /// Typed wrappers for the programmable interval timer I/O ports.
+    /// </summary>
+    protected PitPorts PitPorts { get; }
+
+    /// <summary>
+    /// Typed wrappers for the interrupt controller I/O ports.
+    /// </summary>
+    protected PicPorts PicPorts { get; }
+
+    /// <summary>
+    /// Typed wrappers for the DMA controller I/O ports.
+    /// </summary>
+    protected DmaPorts DmaPorts { get; }
+
+    /// <summary>
+    /// Typed wrappers for the keyboard controller I/O ports.
+    /// </summary>
+    protected KeyboardControllerPorts KeyboardControllerPorts { get; }
+
+    /// <summary>
+    /// Typed wrappers for the CMOS/RTC I/O ports.
+    /// </summary>
+    protected RealTimeClockPorts RealTimeClockPorts { get; }
+
+    /// <summary>
+    /// Typed wrappers for the PC speaker PPI port.
+    /// </summary>
+    protected PcSpeakerPorts PcSpeakerPorts { get; }
+
+    /// <summary>
+    /// Typed wrappers for the Sound Blaster I/O ports.
+    /// </summary>
+    protected SoundBlasterPorts SoundBlasterPorts { get; }
+
+    /// <summary>
+    /// Typed wrappers for the OPL I/O ports.
+    /// </summary>
+    protected Opl3Ports Opl3Ports { get; }
+
+    /// <summary>
+    /// Typed wrappers for the MIDI I/O ports.
+    /// </summary>
+    protected MidiPorts MidiPorts { get; }
+
+    /// <summary>
+    /// Typed wrappers for the Gravis Ultrasound I/O ports.
+    /// </summary>
+    protected GravisUltrasoundPorts GravisUltrasoundPorts { get; }
+
+    /// <summary>
+    /// Typed wrappers for the joystick game port.
+    /// </summary>
+    protected JoystickPorts JoystickPorts { get; }
+
+    /// <summary>
+    /// Typed wrappers for the floppy disk controller I/O ports.
+    /// </summary>
+    protected FloppyControllerPorts FloppyControllerPorts { get; }
+
+    /// <summary>
+    /// The CMOS/RTC device; its register operations are the device-level form of the port 0x70/0x71
+    /// sequences. The interrupt-service helper of int 70h is <see cref="Rtc"/>.
+    /// </summary>
+    protected RealTimeClock Cmos { get; }
+
+    /// <summary>
+    /// The programmable interval timer device; its channel programming operation is the
+    /// device-level form of the port 0x43 / 0x40+channel sequences.
+    /// </summary>
+    protected PitTimer Pit { get; }
+
+    /// <summary>
+    /// The VGA I/O port device; its register and palette operations are the device-level form of the
+    /// index/data port sequences.
+    /// </summary>
+    protected VgaIoPortHandler Vga => Machine.VgaIoPortHandler as VgaIoPortHandler
+        ?? throw FailAsUntested("The installed VGA port handler has no device-operation API");
+
+    /// <summary>
+    /// The OPL synthesizer device; its register write operation is the device-level form of the
+    /// address/data port pairs.
+    /// </summary>
+    protected Opl3Fm Opl { get; }
+
+    /// <summary>
     /// Initializes a new instance.
     /// </summary>
     /// <param name="functionInformations">The dictionary of functions information. Each one can define an optional C# code override of the machine code.</param>
@@ -388,6 +549,7 @@ public class CSharpOverrideHelper {
         Machine = machine;
         Memory = machine.Memory;
         _dualPic = machine.DualPic;
+        _interruptGate = machine.CfgCpu.InterruptGate;
         _timer = machine.Timer;
         _callbackHandler = machine.CallbackHandler;
         EmulatorBreakpointsManager = machine.EmulatorBreakpointsManager;
@@ -397,11 +559,105 @@ public class CSharpOverrideHelper {
         Machine = machine;
         _interruptVectorTable = machine.InterruptVectorTable;
         JumpDispatcher = new();
+        SsUInt8 = new(Memory.UInt8, machine.CpuState.SegmentRegisters);
+        SsUInt16 = new(Memory.UInt16, machine.CpuState.SegmentRegisters);
+        SsUInt32 = new(Memory.UInt32, machine.CpuState.SegmentRegisters);
+        SsInt8 = new(Memory.Int8, machine.CpuState.SegmentRegisters);
+        SsInt16 = new(Memory.Int16, machine.CpuState.SegmentRegisters);
+        SsInt32 = new(Memory.Int32, machine.CpuState.SegmentRegisters);
         Alu8 = new(machine.CpuState);
         Alu16 = new(machine.CpuState);
         Alu32 = new(machine.CpuState);
         ReturnOperationsHelper = new(State, Stack);
+        _typedCalls = new(State, Stack, FailAsUntested);
+        _serviceCalls = new(State, Stack, FailAsUntested);
+        _generatedCalls = new(State, _loggerService, Machine.CfgCpu,
+            FailAsUntested, ExecuteCall, Exit);
+        _dosChildProcesses = new(State, Stack, Memory, () => Dos.ReadPspAddress(),
+            _interruptVectorTable, FailAsUntested, SearchFunctionOverride);
+        VgaPorts = new(machine.IoPortDispatcher);
+        PitPorts = new(machine.IoPortDispatcher);
+        PicPorts = new(machine.IoPortDispatcher);
+        DmaPorts = new(machine.IoPortDispatcher);
+        KeyboardControllerPorts = new(machine.IoPortDispatcher);
+        RealTimeClockPorts = new(machine.IoPortDispatcher);
+        PcSpeakerPorts = new(machine.IoPortDispatcher);
+        SoundBlasterPorts = new(machine.IoPortDispatcher);
+        Opl3Ports = new(machine.IoPortDispatcher);
+        MidiPorts = new(machine.IoPortDispatcher);
+        GravisUltrasoundPorts = new(machine.IoPortDispatcher);
+        JoystickPorts = new(machine.IoPortDispatcher);
+        FloppyControllerPorts = new(machine.IoPortDispatcher);
+        Cmos = machine.RealTimeClock;
+        Pit = machine.Timer;
+        Opl = machine.OPL;
     }
+
+    /// <summary>The installed INT 10h video handler.</summary>
+    public VgaBios Video => GetInterruptHandler<VgaBios>();
+
+    /// <summary>The installed INT 11h equipment list handler.</summary>
+    public BiosEquipmentDeterminationInt11Handler Equipment => GetInterruptHandler<BiosEquipmentDeterminationInt11Handler>();
+
+    /// <summary>The installed INT 12h conventional memory size handler.</summary>
+    public SystemBiosInt12Handler MemorySize => GetInterruptHandler<SystemBiosInt12Handler>();
+
+    /// <summary>The installed INT 13h disk handler.</summary>
+    public SystemBiosInt13Handler Disk => GetInterruptHandler<SystemBiosInt13Handler>();
+
+    /// <summary>The installed INT 14h serial port handler.</summary>
+    public SystemBiosInt14Handler Serial => GetInterruptHandler<SystemBiosInt14Handler>();
+
+    /// <summary>The installed INT 15h system BIOS handler.</summary>
+    public SystemBiosInt15Handler SystemBios => GetInterruptHandler<SystemBiosInt15Handler>();
+
+    /// <summary>The installed INT 16h keyboard handler.</summary>
+    public KeyboardInt16Handler Keyboard => GetInterruptHandler<KeyboardInt16Handler>();
+
+    /// <summary>The installed INT 17h printer handler.</summary>
+    public SystemBiosInt17Handler Printer => GetInterruptHandler<SystemBiosInt17Handler>();
+
+    /// <summary>The installed INT 1Ah clock handler.</summary>
+    public SystemClockInt1AHandler Clock => GetInterruptHandler<SystemClockInt1AHandler>();
+
+    /// <summary>The installed INT 1Ch user timer tick handler.</summary>
+    public DummyInt1CHandler UserTimer => GetInterruptHandler<DummyInt1CHandler>();
+
+    /// <summary>The installed INT 21h DOS handler.</summary>
+    public DosInt21Handler Dos => GetInterruptHandler<DosInt21Handler>();
+
+    /// <summary>DOS INT 20h handler (legacy program terminate).</summary>
+    public DosInt20Handler DosInt20 => GetInterruptHandler<DosInt20Handler>();
+
+    /// <summary>DOS INT 22h handler (terminate address, invoked directly).</summary>
+    public DosInt22Handler DosInt22 => GetInterruptHandler<DosInt22Handler>();
+
+    /// <summary>DOS INT 23h handler (Ctrl-Break terminate).</summary>
+    public DosInt23Handler DosInt23 => GetInterruptHandler<DosInt23Handler>();
+
+    /// <summary>The installed INT 24h critical error handler.</summary>
+    public DosInt24Handler CriticalError => GetInterruptHandler<DosInt24Handler>();
+
+    /// <summary>The installed INT 27h terminate-and-stay-resident handler.</summary>
+    public DosInt27Handler DosInt27 => GetInterruptHandler<DosInt27Handler>();
+
+    /// <summary>The installed INT 28h DOS idle handler.</summary>
+    public DosInt28Handler DosIdle => GetInterruptHandler<DosInt28Handler>();
+
+    /// <summary>The installed INT 2Ah DOS network handler.</summary>
+    public DosInt2aHandler DosNetwork => GetInterruptHandler<DosInt2aHandler>();
+
+    /// <summary>The installed INT 2Fh DOS multiplex handler.</summary>
+    public DosInt2fHandler DosMultiplex => GetInterruptHandler<DosInt2fHandler>();
+
+    /// <summary>The installed INT 33h mouse handler.</summary>
+    public MouseInt33Handler Mouse => GetInterruptHandler<MouseInt33Handler>();
+
+    /// <summary>The installed INT 67h expanded memory handler.</summary>
+    public ExpandedMemoryManager Ems => GetInterruptHandler<ExpandedMemoryManager>();
+
+    /// <summary>The installed INT 70h real-time clock handler.</summary>
+    public RtcInt70Handler Rtc => GetInterruptHandler<RtcInt70Handler>();
 
     /// <summary>
     /// Registers a function at the specified segmented address. <br/>
@@ -436,22 +692,7 @@ public class CSharpOverrideHelper {
         Func<int, Action> overrideFunc,
         bool failOnExisting = true,
         string? name = null) {
-        RegisterOverride(segment, offset, overrideFunc, failOnExisting, false, name);
-    }
-
-    /// <summary>
-    /// Registers generated code at the specified segmented address. Generated code owns the complete
-    /// control flow of its partitions, so the registration makes every control transfer of the override
-    /// land on another override or on the call's expected return address instead of falling back to the
-    /// interpreter. Fails when a function is already registered at that address.
-    /// </summary>
-    /// <param name="segment">The segment part of the segmented address.</param>
-    /// <param name="offset">The offset part of the segmented address.</param>
-    /// <param name="overrideFunc">The function to register.</param>
-    /// <param name="name">The name of the function.</param>
-    /// <exception cref="UnrecoverableException">A function is already registered at that address.</exception>
-    public void DefineFunctionWithoutInterpreterFallback(ushort segment, ushort offset, Func<int, Action> overrideFunc, string name) {
-        RegisterOverride(segment, offset, overrideFunc, true, true, name);
+        RegisterOverride(segment, offset, overrideFunc, failOnExisting, name);
     }
 
     /// <summary>
@@ -463,12 +704,11 @@ public class CSharpOverrideHelper {
     /// <param name="offset">The offset part of the segmented address.</param>
     /// <param name="overrideFunc">The function to register.</param>
     /// <param name="failOnExisting">Whether to fail when a function already exists at the specified address.</param>
-    /// <param name="forbidsInterpreterFallback">Whether the override owns the complete control flow of its code.</param>
     /// <param name="name">The name of the function, or null to parse it from the delegate's method name.</param>
     /// <exception cref="UnrecoverableException">A function already exists at the address and
     /// <paramref name="failOnExisting"/> is set, or the name cannot be parsed.</exception>
     private void RegisterOverride(ushort segment, ushort offset, Func<int, Action> overrideFunc,
-        bool failOnExisting, bool forbidsInterpreterFallback, string? name) {
+        bool failOnExisting, string? name) {
         SegmentedAddress address = new(segment, offset);
         FunctionInformation? existing = GetFunctionAtAddress(failOnExisting, address);
         if (existing?.HasOverride is true) {
@@ -491,7 +731,7 @@ public class CSharpOverrideHelper {
         }
 
         FunctionInformations[address] = new FunctionInformation(address, functionName, overrideFunc) {
-            ForbidsInterpreterFallback = forbidsInterpreterFallback
+            ForbidsInterpreterFallback = ObservedTransfersOnly
         };
     }
 
@@ -556,6 +796,14 @@ public class CSharpOverrideHelper {
     }
 
     /// <summary>
+    /// Returns an <see cref="Action"/> that performs an IRETD instruction (32-bit interrupt return) when invoked.
+    /// </summary>
+    /// <returns>returns an <see cref="Action"/> that performs a 32-bit interrupt return when invoked.</returns>
+    public Action InterruptRet32() {
+        return () => ReturnOperationsHelper.InterruptRet32();
+    }
+
+    /// <summary>
     /// Returns an <see cref="Action"/> that will modify the IP register to the provided value.
     /// </summary>
     /// <param name="ip">The target value for the IP register.</param>
@@ -584,12 +832,23 @@ public class CSharpOverrideHelper {
     /// <param name="expectedReturnIp">The expected value of the IP register after the call.</param>
     /// <param name="function">The function to call.</param>
     public void NearCall(ushort expectedReturnCs, ushort expectedReturnIp, Func<int, Action> function) {
-        ExecuteCallEnsuringSameStack(expectedReturnCs, expectedReturnIp, expectedReturnCs, function, () => {
-            Stack.Push16(expectedReturnIp);
-            Action returnAction = function.Invoke(0);
-            returnAction.Invoke();
-        });
+        NearCallReturnedElsewhere(expectedReturnCs, expectedReturnIp, function, NoRedirectedReturns);
     }
+
+    /// <summary>
+    /// Performs a near call and tells whether it returned to one of the addresses the call was observed
+    /// to be redirected to instead of <paramref name="expectedReturnCs"/>:<paramref name="expectedReturnIp"/>.
+    /// The return address pushed on the stack is still the expected one; a callee that rewrites it and
+    /// lands on a listed address ends the call there without running the override registered there.
+    /// </summary>
+    /// <param name="expectedReturnCs">The expected value of the CS register after the call.</param>
+    /// <param name="expectedReturnIp">The expected value of the IP register after the call.</param>
+    /// <param name="function">The function to call.</param>
+    /// <param name="redirectedReturns">Addresses the call was observed to return to instead of the expected one, with the stack back at its level before the call (for example a callee that skips inline data after the call by adjusting its return address).</param>
+    /// <returns><c>true</c> when the call ended at a redirected return address, <c>false</c> when it
+    /// ended at the expected return address.</returns>
+    public bool NearCallReturnedElsewhere(ushort expectedReturnCs, ushort expectedReturnIp, Func<int, Action> function, SegmentedAddress[] redirectedReturns) =>
+        CallReturnedElsewhere(CallDistance.Near, BitWidth.WORD_16, new SegmentedAddress(expectedReturnCs, expectedReturnIp), expectedReturnCs, function, redirectedReturns);
 
     /// <summary>
     /// Performs a near call with a 32-bit operand size, pushing a 32-bit return EIP onto the stack
@@ -599,12 +858,21 @@ public class CSharpOverrideHelper {
     /// <param name="expectedReturnIp">The expected value of the IP register after the call.</param>
     /// <param name="function">The function to call.</param>
     public void NearCall32(ushort expectedReturnCs, ushort expectedReturnIp, Func<int, Action> function) {
-        ExecuteCallEnsuringSameStack(expectedReturnCs, expectedReturnIp, expectedReturnCs, function, () => {
-            Stack.Push32(expectedReturnIp);
-            Action returnAction = function.Invoke(0);
-            returnAction.Invoke();
-        });
+        NearCall32ReturnedElsewhere(expectedReturnCs, expectedReturnIp, function, NoRedirectedReturns);
     }
+
+    /// <summary>
+    /// Performs a near call with a 32-bit operand size and tells whether it returned to one of the
+    /// redirected return addresses in <paramref name="redirectedReturns"/> instead of the expected one.
+    /// </summary>
+    /// <param name="expectedReturnCs">The expected value of the CS register after the call.</param>
+    /// <param name="expectedReturnIp">The expected value of the IP register after the call.</param>
+    /// <param name="function">The function to call.</param>
+    /// <param name="redirectedReturns">Addresses the call was observed to return to instead of the expected one, with the stack back at its level before the call (for example a callee that skips inline data after the call by adjusting its return address).</param>
+    /// <returns><c>true</c> when the call ended at a redirected return address, <c>false</c> when it
+    /// ended at the expected return address.</returns>
+    public bool NearCall32ReturnedElsewhere(ushort expectedReturnCs, ushort expectedReturnIp, Func<int, Action> function, SegmentedAddress[] redirectedReturns) =>
+        CallReturnedElsewhere(CallDistance.Near, BitWidth.DWORD_32, new SegmentedAddress(expectedReturnCs, expectedReturnIp), expectedReturnCs, function, redirectedReturns);
 
     /// <summary>
     /// Performs a far call.
@@ -614,13 +882,22 @@ public class CSharpOverrideHelper {
     /// <param name="targetCs">The CS value of the callee, executed in for the duration of the call.</param>
     /// <param name="function">The function to call.</param>
     public void FarCall(ushort expectedReturnCs, ushort expectedReturnIp, ushort targetCs, Func<int, Action> function) {
-        ExecuteCallEnsuringSameStack(expectedReturnCs, expectedReturnIp, targetCs, function, () => {
-            Stack.Push16(expectedReturnCs);
-            Stack.Push16(expectedReturnIp);
-            Action returnAction = function.Invoke(0);
-            returnAction.Invoke();
-        });
+        FarCallReturnedElsewhere(expectedReturnCs, expectedReturnIp, targetCs, function, NoRedirectedReturns);
     }
+
+    /// <summary>
+    /// Performs a far call and tells whether it returned to one of the redirected return addresses in
+    /// <paramref name="redirectedReturns"/> instead of the expected one.
+    /// </summary>
+    /// <param name="expectedReturnCs">The expected value of the CS register after the call.</param>
+    /// <param name="expectedReturnIp">The expected value of the IP register after the call.</param>
+    /// <param name="targetCs">The CS value of the callee, executed in for the duration of the call.</param>
+    /// <param name="function">The function to call.</param>
+    /// <param name="redirectedReturns">Addresses the call was observed to return to instead of the expected one, with the stack back at its level before the call (for example a callee that skips inline data after the call by adjusting its return address).</param>
+    /// <returns><c>true</c> when the call ended at a redirected return address, <c>false</c> when it
+    /// ended at the expected return address.</returns>
+    public bool FarCallReturnedElsewhere(ushort expectedReturnCs, ushort expectedReturnIp, ushort targetCs, Func<int, Action> function, SegmentedAddress[] redirectedReturns) =>
+        CallReturnedElsewhere(CallDistance.Far, BitWidth.WORD_16, new SegmentedAddress(expectedReturnCs, expectedReturnIp), targetCs, function, redirectedReturns);
 
     /// <summary>
     /// Performs a far call with a 32-bit operand size, pushing the return address as a 32-bit far pointer
@@ -632,19 +909,376 @@ public class CSharpOverrideHelper {
     /// <param name="targetCs">The CS value of the callee, executed in for the duration of the call.</param>
     /// <param name="function">The function to call.</param>
     public void FarCall32(ushort expectedReturnCs, ushort expectedReturnIp, ushort targetCs, Func<int, Action> function) {
-        ExecuteCallEnsuringSameStack(expectedReturnCs, expectedReturnIp, targetCs, function, () => {
-            Stack.PushFarPointer32(new SegmentedAddress32(expectedReturnCs, expectedReturnIp));
-            Action returnAction = function.Invoke(0);
-            returnAction.Invoke();
-        });
+        FarCall32ReturnedElsewhere(expectedReturnCs, expectedReturnIp, targetCs, function, NoRedirectedReturns);
     }
+
+    /// <summary>
+    /// Performs a far call with a 32-bit operand size and tells whether it returned to one of the
+    /// redirected return addresses in <paramref name="redirectedReturns"/> instead of the expected one.
+    /// </summary>
+    /// <param name="expectedReturnCs">The expected value of the CS register after the call.</param>
+    /// <param name="expectedReturnIp">The expected value of the IP register after the call.</param>
+    /// <param name="targetCs">The CS value of the callee, executed in for the duration of the call.</param>
+    /// <param name="function">The function to call.</param>
+    /// <param name="redirectedReturns">Addresses the call was observed to return to instead of the expected one, with the stack back at its level before the call (for example a callee that skips inline data after the call by adjusting its return address).</param>
+    /// <returns><c>true</c> when the call ended at a redirected return address, <c>false</c> when it
+    /// ended at the expected return address.</returns>
+    public bool FarCall32ReturnedElsewhere(ushort expectedReturnCs, ushort expectedReturnIp, ushort targetCs, Func<int, Action> function, SegmentedAddress[] redirectedReturns) =>
+        CallReturnedElsewhere(CallDistance.Far, BitWidth.DWORD_32, new SegmentedAddress(expectedReturnCs, expectedReturnIp), targetCs, function, redirectedReturns);
+
+    private bool CallReturnedElsewhere(CallDistance callDistance, BitWidth bitWidth, SegmentedAddress expectedReturn,
+        ushort calleeCs, Func<int, Action> callee, SegmentedAddress[] redirectedReturns) {
+        uint stackBeforeCall = State.StackPhysicalAddress;
+        Stack.PushReturnAddress(callDistance, bitWidth, expectedReturn);
+        return _generatedCalls.RunCall(expectedReturn, stackBeforeCall, calleeCs, callee, redirectedReturns,
+            interruptCall: false, observedTransfersOnly: ObservedTransfersOnly);
+    }
+
+    /// <summary>
+    /// Performs a typed near call: pushes <paramref name="expectedReturnIp"/> on the stack exactly like
+    /// <see cref="NearCall(ushort, ushort, Func{int, Action})"/>, runs the typed callee and then requires
+    /// CS:IP to be the expected return address.
+    /// </summary>
+    /// <param name="expectedReturnCs">The expected value of the CS register after the call.</param>
+    /// <param name="expectedReturnIp">The expected value of the IP register after the call.</param>
+    /// <param name="typedCall">The typed callee. It ends with <see cref="NearReturn"/> or
+    /// <see cref="FarReturn"/>, which pops the pushed return address, then returns its value.</param>
+    /// <typeparam name="T">The return type of the typed callee.</typeparam>
+    /// <returns>The value the typed callee returned.</returns>
+    /// <remarks>
+    /// No dispatcher identity is taken and no override chain runs: typed calls are only emitted for callees
+    /// without a cyclic jump that always return to their caller, and every call helper inside a typed callee
+    /// opens its own dispatcher scope. A <see cref="CallStackUnwindException"/> is not caught: a typed
+    /// callee that returns to a different address than pushed unwinds to the outer call expecting it.
+    /// Typed callees are eligible only when their return exits provably leave SP at its entry delta
+    /// and never write their own return frame, so the unwind is a safety net for the cases that
+    /// defeat those static checks at run time (for example an aliasing write through another
+    /// segment), not the normal path.
+    /// </remarks>
+    /// <exception cref="UnrecoverableException">The typed callee did not return to the expected return address.</exception>
+    public T NearCall<T>(ushort expectedReturnCs, ushort expectedReturnIp, Func<T> typedCall) {
+        return _typedCalls.ExecuteTypedCall(expectedReturnCs, expectedReturnIp, expectedReturnCs, CallDistance.Near,
+            BitWidth.WORD_16, typedCall);
+    }
+
+    /// <summary>
+    /// Performs a typed near call of a callee that returns no value: same stack contract as
+    /// <see cref="NearCall{T}(ushort, ushort, Func{T})"/>.
+    /// </summary>
+    /// <param name="expectedReturnCs">The expected value of the CS register after the call.</param>
+    /// <param name="expectedReturnIp">The expected value of the IP register after the call.</param>
+    /// <param name="typedCall">The typed callee, ending with <see cref="NearReturn"/> or <see cref="FarReturn"/>.</param>
+    /// <exception cref="UnrecoverableException">The typed callee did not return to the expected return address.</exception>
+    public void NearCall(ushort expectedReturnCs, ushort expectedReturnIp, Action typedCall) {
+        _typedCalls.ExecuteTypedCall(expectedReturnCs, expectedReturnIp, expectedReturnCs, CallDistance.Near,
+            BitWidth.WORD_16, typedCall);
+    }
+
+    /// <summary>
+    /// Performs a typed far call: pushes <paramref name="expectedReturnCs"/> then
+    /// <paramref name="expectedReturnIp"/> on the stack exactly like
+    /// <see cref="FarCall(ushort, ushort, ushort, Func{int, Action})"/>, sets CS to
+    /// <paramref name="targetCs"/>, runs the typed callee and then requires CS:IP to be the expected return
+    /// address.
+    /// </summary>
+    /// <param name="expectedReturnCs">The expected value of the CS register after the call.</param>
+    /// <param name="expectedReturnIp">The expected value of the IP register after the call.</param>
+    /// <param name="targetCs">The CS value of the callee, executed in for the duration of the call.</param>
+    /// <param name="typedCall">The typed callee, ending with <see cref="NearReturn"/> or <see cref="FarReturn"/>.</param>
+    /// <typeparam name="T">The return type of the typed callee.</typeparam>
+    /// <returns>The value the typed callee returned.</returns>
+    /// <exception cref="UnrecoverableException">The typed callee did not return to the expected return address.</exception>
+    public T FarCall<T>(ushort expectedReturnCs, ushort expectedReturnIp, ushort targetCs, Func<T> typedCall) {
+        return _typedCalls.ExecuteTypedCall(expectedReturnCs, expectedReturnIp, targetCs, CallDistance.Far,
+            BitWidth.WORD_16, typedCall);
+    }
+
+    /// <summary>
+    /// Performs a typed far call of a callee that returns no value: same stack contract as
+    /// <see cref="FarCall{T}(ushort, ushort, ushort, Func{T})"/>.
+    /// </summary>
+    /// <param name="expectedReturnCs">The expected value of the CS register after the call.</param>
+    /// <param name="expectedReturnIp">The expected value of the IP register after the call.</param>
+    /// <param name="targetCs">The CS value of the callee, executed in for the duration of the call.</param>
+    /// <param name="typedCall">The typed callee, ending with <see cref="NearReturn"/> or <see cref="FarReturn"/>.</param>
+    /// <exception cref="UnrecoverableException">The typed callee did not return to the expected return address.</exception>
+    public void FarCall(ushort expectedReturnCs, ushort expectedReturnIp, ushort targetCs, Action typedCall) {
+        _typedCalls.ExecuteTypedCall(expectedReturnCs, expectedReturnIp, targetCs, CallDistance.Far,
+            BitWidth.WORD_16, typedCall);
+    }
+
+    /// <summary>
+    /// Performs a typed near call with a 32-bit operand size: pushes a 32-bit return EIP exactly like
+    /// <see cref="NearCall32(ushort, ushort, Func{int, Action})"/>, runs the typed callee and then
+    /// requires CS:IP to be the expected return address.
+    /// </summary>
+    /// <param name="expectedReturnCs">The expected value of the CS register after the call.</param>
+    /// <param name="expectedReturnIp">The expected value of the IP register after the call.</param>
+    /// <param name="typedCall">The typed callee, ending with <see cref="NearReturn32"/> or
+    /// <see cref="FarReturn32"/>.</param>
+    /// <typeparam name="T">The return type of the typed callee.</typeparam>
+    /// <returns>The value the typed callee returned.</returns>
+    /// <exception cref="UnrecoverableException">The typed callee did not return to the expected return address.</exception>
+    public T NearCall32<T>(ushort expectedReturnCs, ushort expectedReturnIp, Func<T> typedCall) {
+        return _typedCalls.ExecuteTypedCall(expectedReturnCs, expectedReturnIp, expectedReturnCs, CallDistance.Near,
+            BitWidth.DWORD_32, typedCall);
+    }
+
+    /// <summary>
+    /// Performs a typed near call of a callee that returns no value: same stack contract as
+    /// <see cref="NearCall32{T}(ushort, ushort, Func{T})"/>.
+    /// </summary>
+    /// <param name="expectedReturnCs">The expected value of the CS register after the call.</param>
+    /// <param name="expectedReturnIp">The expected value of the IP register after the call.</param>
+    /// <param name="typedCall">The typed callee, ending with <see cref="NearReturn32"/> or
+    /// <see cref="FarReturn32"/>.</param>
+    /// <exception cref="UnrecoverableException">The typed callee did not return to the expected return address.</exception>
+    public void NearCall32(ushort expectedReturnCs, ushort expectedReturnIp, Action typedCall) {
+        _typedCalls.ExecuteTypedCall(expectedReturnCs, expectedReturnIp, expectedReturnCs, CallDistance.Near,
+            BitWidth.DWORD_32, typedCall);
+    }
+
+    /// <summary>
+    /// Performs a typed far call with a 32-bit operand size: pushes the return address as a 32-bit
+    /// far pointer exactly like <see cref="FarCall32(ushort, ushort, ushort, Func{int, Action})"/>,
+    /// sets CS to <paramref name="targetCs"/>, runs the typed callee and then requires CS:IP to be
+    /// the expected return address.
+    /// </summary>
+    /// <param name="expectedReturnCs">The expected value of the CS register after the call.</param>
+    /// <param name="expectedReturnIp">The expected value of the IP register after the call.</param>
+    /// <param name="targetCs">The CS value of the callee, executed in for the duration of the call.</param>
+    /// <param name="typedCall">The typed callee, ending with <see cref="NearReturn32"/> or
+    /// <see cref="FarReturn32"/>.</param>
+    /// <typeparam name="T">The return type of the typed callee.</typeparam>
+    /// <returns>The value the typed callee returned.</returns>
+    /// <exception cref="UnrecoverableException">The typed callee did not return to the expected return address.</exception>
+    public T FarCall32<T>(ushort expectedReturnCs, ushort expectedReturnIp, ushort targetCs, Func<T> typedCall) {
+        return _typedCalls.ExecuteTypedCall(expectedReturnCs, expectedReturnIp, targetCs, CallDistance.Far,
+            BitWidth.DWORD_32, typedCall);
+    }
+
+    /// <summary>
+    /// Performs a typed far call of a callee that returns no value: same stack contract as
+    /// <see cref="FarCall32{T}(ushort, ushort, ushort, Func{T})"/>.
+    /// </summary>
+    /// <param name="expectedReturnCs">The expected value of the CS register after the call.</param>
+    /// <param name="expectedReturnIp">The expected value of the IP register after the call.</param>
+    /// <param name="targetCs">The CS value of the callee, executed in for the duration of the call.</param>
+    /// <param name="typedCall">The typed callee, ending with <see cref="NearReturn32"/> or
+    /// <see cref="FarReturn32"/>.</param>
+    /// <exception cref="UnrecoverableException">The typed callee did not return to the expected return address.</exception>
+    public void FarCall32(ushort expectedReturnCs, ushort expectedReturnIp, ushort targetCs, Action typedCall) {
+        _typedCalls.ExecuteTypedCall(expectedReturnCs, expectedReturnIp, targetCs, CallDistance.Far,
+            BitWidth.DWORD_32, typedCall);
+    }
+
+    /// <summary>
+    /// Pops the stacked near return address (IP) immediately, with the same operand bytes as a
+    /// <c>ret n</c>: the return of a typed callee, which has no <see cref="Action"/> to return.
+    /// </summary>
+    /// <param name="numberOfBytesToPop">Bytes to pop after the return address (0 for a plain <c>ret</c>).</param>
+    public void NearReturn(ushort numberOfBytesToPop) => ReturnOperationsHelper.NearRet16(numberOfBytesToPop);
+
+    /// <summary>
+    /// Pops the stacked near return address (IP) immediately, the plain <c>ret</c> of a typed callee that
+    /// pops no parameter bytes.
+    /// </summary>
+    public void NearReturn() => NearReturn(0);
+
+    /// <summary>
+    /// Pops the stacked far return address (CS:IP) immediately, with the same operand bytes as a
+    /// <c>retf n</c>: the return of a typed callee, which has no <see cref="Action"/> to return.
+    /// </summary>
+    /// <param name="numberOfBytesToPop">Bytes to pop after the return address (0 for a plain <c>retf</c>).</param>
+    public void FarReturn(ushort numberOfBytesToPop) => ReturnOperationsHelper.FarRet16(numberOfBytesToPop);
+
+    /// <summary>
+    /// Pops the stacked far return address (CS:IP) immediately, the plain <c>retf</c> of a typed callee
+    /// that pops no parameter bytes.
+    /// </summary>
+    public void FarReturn() => FarReturn(0);
+
+    /// <summary>
+    /// Pops the stacked near return address (EIP) immediately, with the same operand bytes as an
+    /// <c>o32 ret n</c>: the return of a typed callee, which has no <see cref="Action"/> to return.
+    /// </summary>
+    /// <param name="numberOfBytesToPop">Bytes to pop after the return address (0 for a plain <c>o32 ret</c>).</param>
+    public void NearReturn32(ushort numberOfBytesToPop) => ReturnOperationsHelper.NearRet32(numberOfBytesToPop);
+
+    /// <summary>
+    /// Pops the stacked near return address (EIP) immediately, the plain <c>o32 ret</c> of a typed
+    /// callee that pops no parameter bytes.
+    /// </summary>
+    public void NearReturn32() => NearReturn32(0);
+
+    /// <summary>
+    /// Pops the stacked far return address (CS:EIP) immediately, with the same operand bytes as an
+    /// <c>o32 retf n</c>: the return of a typed callee, which has no <see cref="Action"/> to return.
+    /// </summary>
+    /// <param name="numberOfBytesToPop">Bytes to pop after the return address (0 for a plain <c>o32 retf</c>).</param>
+    public void FarReturn32(ushort numberOfBytesToPop) => ReturnOperationsHelper.FarRet32(numberOfBytesToPop);
+
+    /// <summary>
+    /// Pops the stacked far return address (CS:EIP) immediately, the plain <c>o32 retf</c> of a
+    /// typed callee that pops no parameter bytes.
+    /// </summary>
+    public void FarReturn32() => FarReturn32(0);
+
+    /// <summary>
+    /// Performs a typed near call with the argument pushes folded into the call, without a caller
+    /// clean-up: the no-<paramref name="cleanupBytes"/> form of
+    /// <see cref="CallWithStackArguments{T}(ushort, ushort, int, Func{T}, ushort[])"/>.
+    /// </summary>
+    /// <param name="expectedReturnCs">The expected value of the CS register after the call.</param>
+    /// <param name="expectedReturnIp">The expected value of the IP register after the call.</param>
+    /// <param name="typedCall">The typed callee, ending with <see cref="NearReturn"/> or
+    /// <see cref="FarReturn"/>.</param>
+    /// <param name="arguments">The argument words in callee slot order (first slot first); the helper
+    /// pushes the last word first.</param>
+    /// <typeparam name="T">The return type of the typed callee.</typeparam>
+    /// <returns>The value the typed callee returned.</returns>
+    /// <exception cref="UnrecoverableException">The typed callee did not return to the expected return address.</exception>
+    public T CallWithStackArguments<T>(ushort expectedReturnCs, ushort expectedReturnIp,
+        Func<T> typedCall, params ushort[] arguments) =>
+        CallWithStackArguments(expectedReturnCs, expectedReturnIp, 0, typedCall, arguments);
+
+    /// <summary>
+    /// Performs a typed near call with the argument pushes folded into the call: pushes
+    /// <paramref name="arguments"/> in reverse argument order (the order the original
+    /// <c>push</c> instructions ran, so the memory writes are identical), then performs the same
+    /// near typed call as <see cref="NearCall{T}(ushort, ushort, Func{T})"/> and finally steps SP by
+    /// <paramref name="cleanupBytes"/> (the caller's <c>add sp,n</c> whose flags were dead).
+    /// </summary>
+    /// <param name="expectedReturnCs">The expected value of the CS register after the call.</param>
+    /// <param name="expectedReturnIp">The expected value of the IP register after the call.</param>
+    /// <param name="cleanupBytes">The bytes the caller pops after the call; 0 when the callee's
+    /// <c>ret n</c> or no clean-up instruction consumes the arguments.</param>
+    /// <param name="typedCall">The typed callee, ending with <see cref="NearReturn"/> or
+    /// <see cref="FarReturn"/>.</param>
+    /// <param name="arguments">The argument words in callee slot order (first slot first); the helper
+    /// pushes the last word first.</param>
+    /// <typeparam name="T">The return type of the typed callee.</typeparam>
+    /// <returns>The value the typed callee returned.</returns>
+    /// <exception cref="UnrecoverableException">The typed callee did not return to the expected return address.</exception>
+    public T CallWithStackArguments<T>(ushort expectedReturnCs, ushort expectedReturnIp,
+        int cleanupBytes, Func<T> typedCall, params ushort[] arguments) =>
+        _typedCalls.CallWithStackArgumentsCore(expectedReturnCs, expectedReturnIp, cleanupBytes, typedCall,
+            arguments, 0);
+
+    /// <summary>
+    /// Performs a typed near call reserving the argument stack space without writing it: steps SP
+    /// by <paramref name="argumentBytes"/> exactly as the pushes of
+    /// <see cref="CallWithStackArguments{T}(ushort, ushort, int, Func{T}, ushort[])"/> would, but
+    /// leaves the bytes untouched because the callee reads them as parameters and the slots are
+    /// proved private. Generated code calls this only under the
+    /// <c>AbandonedStackSlotsUnobserved</c> relaxation.
+    /// </summary>
+    /// <param name="expectedReturnCs">The expected value of the CS register after the call.</param>
+    /// <param name="expectedReturnIp">The expected value of the IP register after the call.</param>
+    /// <param name="argumentBytes">The bytes the argument pushes would have written.</param>
+    /// <param name="typedCall">The typed callee, ending with <see cref="NearReturn"/> or
+    /// <see cref="FarReturn"/>.</param>
+    /// <typeparam name="T">The return type of the typed callee.</typeparam>
+    /// <returns>The value the typed callee returned.</returns>
+    /// <exception cref="UnrecoverableException">The typed callee did not return to the expected return address.</exception>
+    public T CallWithStackSpace<T>(ushort expectedReturnCs, ushort expectedReturnIp,
+        int argumentBytes, Func<T> typedCall) =>
+        CallWithStackSpace(expectedReturnCs, expectedReturnIp, 0, argumentBytes, typedCall);
+
+    /// <summary>
+    /// Performs a typed near call reserving the argument stack space without writing it: same
+    /// stack contract as
+    /// <see cref="CallWithStackSpace{T}(ushort, ushort, int, Func{T})"/> plus the caller's
+    /// <paramref name="cleanupBytes"/> step afterwards.
+    /// </summary>
+    /// <param name="expectedReturnCs">The expected value of the CS register after the call.</param>
+    /// <param name="expectedReturnIp">The expected value of the IP register after the call.</param>
+    /// <param name="cleanupBytes">The bytes the caller pops after the call.</param>
+    /// <param name="argumentBytes">The bytes the argument pushes would have written.</param>
+    /// <param name="typedCall">The typed callee, ending with <see cref="NearReturn"/> or
+    /// <see cref="FarReturn"/>.</param>
+    /// <typeparam name="T">The return type of the typed callee.</typeparam>
+    /// <returns>The value the typed callee returned.</returns>
+    /// <exception cref="UnrecoverableException">The typed callee did not return to the expected return address.</exception>
+    public T CallWithStackSpace<T>(ushort expectedReturnCs, ushort expectedReturnIp,
+        int cleanupBytes, int argumentBytes, Func<T> typedCall) =>
+        _typedCalls.CallWithStackArgumentsCore(expectedReturnCs, expectedReturnIp, cleanupBytes, typedCall,
+            [], argumentBytes);
+
+    /// <summary>
+    /// Performs a typed near call with the argument pushes folded into the call, for a callee that
+    /// returns no value and whose caller runs no clean-up: the no-cleanup form of
+    /// <see cref="CallWithStackArguments(ushort, ushort, int, Action, ushort[])"/>.
+    /// </summary>
+    /// <param name="expectedReturnCs">The expected value of the CS register after the call.</param>
+    /// <param name="expectedReturnIp">The expected value of the IP register after the call.</param>
+    /// <param name="typedCall">The typed callee, ending with <see cref="NearReturn"/> or
+    /// <see cref="FarReturn"/>.</param>
+    /// <param name="arguments">The argument words in callee slot order.</param>
+    /// <exception cref="UnrecoverableException">The typed callee did not return to the expected return address.</exception>
+    public void CallWithStackArguments(ushort expectedReturnCs, ushort expectedReturnIp,
+        Action typedCall, params ushort[] arguments) =>
+        CallWithStackArguments(expectedReturnCs, expectedReturnIp, 0, typedCall, arguments);
+
+    /// <summary>
+    /// Performs a typed near call with the argument pushes folded into the call, for a callee that
+    /// returns no value: same stack contract as
+    /// <see cref="CallWithStackArguments{T}(ushort, ushort, int, Func{T}, ushort[])"/>.
+    /// </summary>
+    /// <param name="expectedReturnCs">The expected value of the CS register after the call.</param>
+    /// <param name="expectedReturnIp">The expected value of the IP register after the call.</param>
+    /// <param name="cleanupBytes">The bytes the caller pops after the call.</param>
+    /// <param name="typedCall">The typed callee.</param>
+    /// <param name="arguments">The argument words in callee slot order.</param>
+    /// <exception cref="UnrecoverableException">The typed callee did not return to the expected return address.</exception>
+    public void CallWithStackArguments(ushort expectedReturnCs, ushort expectedReturnIp,
+        int cleanupBytes, Action typedCall, params ushort[] arguments) =>
+        _typedCalls.CallWithStackArgumentsCore(expectedReturnCs, expectedReturnIp, cleanupBytes, typedCall,
+            arguments, 0);
+
+    /// <summary>
+    /// Performs a typed near call reserving the argument stack space without writing it, for a
+    /// callee that returns no value: same stack contract as
+    /// <see cref="CallWithStackSpace{T}(ushort, ushort, int, int, Func{T})"/>.
+    /// </summary>
+    /// <param name="expectedReturnCs">The expected value of the CS register after the call.</param>
+    /// <param name="expectedReturnIp">The expected value of the IP register after the call.</param>
+    /// <param name="argumentBytes">The bytes the argument pushes would have written.</param>
+    /// <param name="typedCall">The typed callee.</param>
+    /// <exception cref="UnrecoverableException">The typed callee did not return to the expected return address.</exception>
+    public void CallWithStackSpace(ushort expectedReturnCs, ushort expectedReturnIp,
+        int argumentBytes, Action typedCall) =>
+        CallWithStackSpace(expectedReturnCs, expectedReturnIp, 0, argumentBytes, typedCall);
+
+    /// <summary>
+    /// Performs a typed near call reserving the argument stack space without writing it, for a
+    /// callee that returns no value and whose caller pops <paramref name="cleanupBytes"/> after
+    /// the call.
+    /// </summary>
+    /// <param name="expectedReturnCs">The expected value of the CS register after the call.</param>
+    /// <param name="expectedReturnIp">The expected value of the IP register after the call.</param>
+    /// <param name="cleanupBytes">The bytes the caller pops after the call.</param>
+    /// <param name="argumentBytes">The bytes the argument pushes would have written.</param>
+    /// <param name="typedCall">The typed callee.</param>
+    /// <exception cref="UnrecoverableException">The typed callee did not return to the expected return address.</exception>
+    public void CallWithStackSpace(ushort expectedReturnCs, ushort expectedReturnIp,
+        int cleanupBytes, int argumentBytes, Action typedCall) =>
+        _typedCalls.CallWithStackArgumentsCore(expectedReturnCs, expectedReturnIp, cleanupBytes, typedCall,
+            [], argumentBytes);
+
+    /// <summary>
+    /// The no-op <see cref="Action"/> an entry wrapper returns after its typed method already performed
+    /// the return (<see cref="NearReturn"/> / <see cref="FarReturn"/> popped the stacked return address and
+    /// set CS:IP). Returning it is exact: the wrapper adds no frame and the action does nothing.
+    /// </summary>
+    public static Action Returned { get; } = () => { };
 
     /// <summary>
     /// Call the given callback number
     /// </summary>
     /// <param name="callbackNumber">The callback identifier.</param>
     public void Callback(ushort callbackNumber) {
-        _callbackHandler.RunFromOverriden(callbackNumber);
+        _callbackHandler.Run(callbackNumber);
     }
 
     /// <summary>
@@ -662,7 +1296,7 @@ public class CSharpOverrideHelper {
     public bool CallbackMovedCsIp(ushort cs, ushort ip, ushort callbackNumber) {
         State.CS = cs;
         State.IP = ip;
-        _callbackHandler.RunFromOverriden(callbackNumber);
+        _callbackHandler.Run(callbackNumber);
         if (!State.IsRunning) {
             Exit();
         }
@@ -687,6 +1321,36 @@ public class CSharpOverrideHelper {
     }
 
     /// <summary>
+    /// Runs a managed internal-program child to its terminate, then resumes the parent's observed
+    /// fallthrough at <paramref name="resumeCs"/>:<paramref name="resumeIp"/>. A terminate
+    /// targeting anywhere else propagates.
+    /// </summary>
+    /// <param name="resumeCs">Segment of the parent's observed resume address.</param>
+    /// <param name="resumeIp">Offset of the parent's observed resume address.</param>
+    /// <param name="child">The child's generated entry.</param>
+    /// <param name="continuation">The parent's generated continuation at the resume address.</param>
+    /// <returns>The action ending the dispatch.</returns>
+    public Action RunInternalProgramChild(ushort resumeCs, ushort resumeIp,
+        Func<int, Action> child, Func<int, Action> continuation) =>
+        _dosChildProcesses.RunInternalProgramChild(resumeCs, resumeIp, child, continuation);
+
+    /// <summary>
+    /// The root entry of a program a terminate can resume through the batch engine: runs
+    /// <paramref name="program"/>, and while a terminate resumes at an entry
+    /// <paramref name="batchPrograms"/> arms - a batch launch's observed entry - runs that entry,
+    /// so a batch of programs plays inside the root's dispatch like the interpreted run. A resume
+    /// at an address discovery never armed fails as untested; a halt propagates.
+    /// </summary>
+    /// <param name="program">The generated entry the program starts at.</param>
+    /// <param name="batchPrograms">The (resume address, entry) pairs the observed terminates
+    /// resume at.</param>
+    /// <returns>The root entry action: it ends only when the program halts or an unobserved
+    /// resume unwinds.</returns>
+    public Func<int, Action> RunBatchPrograms(Func<int, Action> program,
+        params DetourBeforeReturn[] batchPrograms) =>
+        _dosChildProcesses.RunBatchPrograms(program, batchPrograms);
+
+    /// <summary>
     /// Performs an interrupt call by executing the given function and returning to the specified return address.
     /// </summary>
     /// <param name="expectedReturnCs">The expected value of the CS register after the interrupt call.</param>
@@ -694,14 +1358,41 @@ public class CSharpOverrideHelper {
     /// <param name="targetCs">The CS value of the interrupt handler, executed in for the duration of the call.</param>
     /// <param name="function">The function to execute as part of the interrupt call.</param>
     public void InterruptCall(ushort expectedReturnCs, ushort expectedReturnIp, ushort targetCs, Func<int, Action> function) {
-        ExecuteCallEnsuringSameStack(expectedReturnCs, expectedReturnIp, targetCs, function, () => {
-            Stack.Push16(State.Flags.FlagRegister16);
-            InterruptFlag = false;
-            Stack.Push16(expectedReturnCs);
-            Stack.Push16(expectedReturnIp);
-            Action returnAction = function.Invoke(0);
-            returnAction.Invoke();
-        });
+        ExecuteInterruptCall(expectedReturnCs, expectedReturnIp, targetCs, function, NoRedirectedReturns);
+    }
+
+    /// <summary>
+    /// Performs an interrupt call and tells whether the handler returned to one of the addresses the
+    /// call was observed to be redirected to instead of
+    /// <paramref name="expectedReturnCs"/>:<paramref name="expectedReturnIp"/>.
+    /// The return address pushed on the stack is still the expected one, so handlers that read operand
+    /// bytes from it keep working; a handler that rewrites the stacked return address and lands on a
+    /// listed address ends the call there without running the override registered there.
+    /// </summary>
+    /// <param name="expectedReturnCs">The expected value of the CS register after the interrupt call.</param>
+    /// <param name="expectedReturnIp">The expected value of the IP register after the interrupt call.</param>
+    /// <param name="vectorNumber">The vector number to call for the interrupt.</param>
+    /// <param name="redirectedReturns">Addresses the call was observed to return to instead of the expected one, with the stack back at its level before the call (for example a callee that skips inline data after the call by adjusting its return address).</param>
+    /// <returns><c>true</c> when the call ended at a redirected return address, <c>false</c> when it
+    /// ended at the expected return address.</returns>
+    /// <exception cref="UnrecoverableException">If the interrupt vector number is not recognized.</exception>
+    public bool InterruptCallReturnedElsewhere(ushort expectedReturnCs, ushort expectedReturnIp, byte vectorNumber, SegmentedAddress[] redirectedReturns) {
+        SegmentedAddress target = Machine.InterruptVectorTable[vectorNumber];
+        Func<int, Action>? function = SearchFunctionOverride(target);
+        if (function is null) {
+            throw FailAsUntested($"Could not find an override at address {target}");
+        }
+
+        return ExecuteInterruptCall(expectedReturnCs, expectedReturnIp, target.Segment, function, redirectedReturns);
+    }
+
+    private bool ExecuteInterruptCall(ushort expectedReturnCs, ushort expectedReturnIp, ushort calleeCs, Func<int, Action> callee, SegmentedAddress[] redirectedReturns) {
+        SegmentedAddress expectedReturn = new(expectedReturnCs, expectedReturnIp);
+        uint stackBeforeCall = State.StackPhysicalAddress;
+        Stack.PushInterruptFrame(expectedReturn);
+        InterruptFlag = false;
+        return _generatedCalls.RunCall(expectedReturn, stackBeforeCall, calleeCs, callee, redirectedReturns,
+            interruptCall: true, observedTransfersOnly: ObservedTransfersOnly);
     }
 
     /// <summary>
@@ -712,13 +1403,267 @@ public class CSharpOverrideHelper {
     /// <param name="vectorNumber">The vector number to call for the interrupt.</param>
     /// <exception cref="UnrecoverableException">If the interrupt vector number is not recognized.</exception>
     public void InterruptCall(ushort expectedReturnCs, ushort expectedReturnIp, byte vectorNumber) {
-        SegmentedAddress target = Machine.InterruptVectorTable[vectorNumber];
-        Func<int, Action>? function = SearchFunctionOverride(target);
-        if (function is null) {
-            throw FailAsUntested($"Could not find an override at address {target}");
-        }
+        InterruptCallReturnedElsewhere(expectedReturnCs, expectedReturnIp, vectorNumber, NoRedirectedReturns);
+    }
 
-        InterruptCall(expectedReturnCs, expectedReturnIp, target.Segment, function);
+    /// <summary>
+    /// An instruction probe: tells <see cref="Machine.InstructionProbeObserver"/> that the instruction at
+    /// <paramref name="cs"/>:<paramref name="ip"/> starts. Generated code produced with the instruction probe
+    /// option calls it before the statements of each instruction.
+    /// </summary>
+    /// <param name="cs">The segment of the instruction.</param>
+    /// <param name="ip">The offset of the instruction.</param>
+    public void InstructionStart(ushort cs, ushort ip) {
+        Machine.InstructionProbeObserver?.OnInstructionStart(new SegmentedAddress(cs, ip));
+    }
+
+    /// <summary>
+    /// A branch probe: reports the value of a condition to <see cref="Machine.BranchProbeObserver"/> and
+    /// returns it. Generated code produced with the branch probe option wraps the condition of each
+    /// <c>if</c>, loop and conditional expression in a call of this method.
+    /// </summary>
+    /// <param name="site">The site number of the probe, as listed in the manifest of the generated program.
+    /// </param>
+    /// <param name="condition">The value of the condition.</param>
+    /// <returns><paramref name="condition"/>.</returns>
+    public bool Branch(int site, bool condition) {
+        Machine.BranchProbeObserver?.OnBranch(site, condition);
+        return condition;
+    }
+
+    /// <summary>
+    /// A switch probe: reports the value a <c>switch</c> selects on to
+    /// <see cref="Machine.BranchProbeObserver"/> and returns it with its type unchanged.
+    /// </summary>
+    /// <typeparam name="T">The integer type of the value.</typeparam>
+    /// <param name="site">The site number of the probe, as listed in the manifest of the generated program.
+    /// </param>
+    /// <param name="value">The value of the <c>switch</c>.</param>
+    /// <returns><paramref name="value"/>.</returns>
+    public T Selector<T>(int site, T value) where T : struct, IBinaryInteger<T> {
+        Machine.BranchProbeObserver?.OnSelector(site, uint.CreateTruncating(value));
+        return value;
+    }
+
+    /// <summary>
+    /// Tells the service call observer that the statement after this one calls the implementation of an
+    /// interrupt service directly. Generated code produced with the check build option calls it before each
+    /// such call, because a direct call passes no handler code that could raise the event. The event equals
+    /// the one the same service raises when it is reached through its stub, except for
+    /// <see cref="ServiceCall.Direct"/>.
+    /// Does nothing when <see cref="ServiceCallEvents.Observer"/> is not set, and for a vector whose installed
+    /// handler raises no event through its stub either (see <see cref="IServiceCallObserver"/>).
+    /// </summary>
+    /// <param name="vectorNumber">The interrupt vector of the service.</param>
+    /// <param name="selector">The selector value of the service, or <c>null</c> for a handler with a single
+    /// service.</param>
+    /// <param name="inputs">The value of each input the service entry binds to its implementation, in the
+    /// entry's order, encoded as <see cref="ServiceCallInputs.Read"/> encodes the registers.</param>
+    /// <exception cref="InvalidOperationException">The number of inputs differs from the number the service
+    /// entry binds.</exception>
+    public void ServiceCalled(byte vectorNumber, int? selector, params uint[] inputs) {
+        InstalledInterruptHandlers installed = Machine.InstalledInterruptHandlers;
+        if (installed.ServiceCallEvents.ObserverFor(vectorNumber) is not { } observer
+            || !installed.TryGetHandler(vectorNumber, out IInterruptHandler? handler)
+            || handler is not InterruptHandler) {
+            return;
+        }
+        InterruptServiceEntry entry = handler.Services switch {
+            HandlerServices.SingleService single => single.Service,
+            HandlerServices.SelectedServices selected when selector is { } selectorValue =>
+                selected.Services.GetValueOrDefault(selectorValue) ?? InterruptServiceEntry.Unknown,
+            _ => InterruptServiceEntry.Unknown
+        };
+        if (entry.Inputs.Count != inputs.Length) {
+            throw new InvalidOperationException(
+                $"Service {entry.Name} of interrupt 0x{vectorNumber:X2} binds {entry.Inputs.Count} inputs, but {inputs.Length} were given.");
+        }
+        ServiceCallInput[] callInputs = new ServiceCallInput[inputs.Length];
+        for (int i = 0; i < inputs.Length; i++) {
+            callInputs[i] = new ServiceCallInput(entry.Inputs[i], inputs[i]);
+        }
+        observer.OnServiceCall(new ServiceCall(vectorNumber, selector, entry, true, callInputs));
+    }
+
+    /// <summary>
+    /// Performs a typed interrupt service call with the same stack traffic the interpreted
+    /// <c>int</c> + stub + <c>iret</c> path performs: pushes the FLAGS/CS/IP frame, clears IF,
+    /// runs the handler's entry bookkeeping (<see cref="InterruptHandler.OnInterruptEntry"/>),
+    /// invokes the service implementation, then pops the frame like <c>iret</c> does and restores
+    /// the stacked FLAGS (including the flags <paramref name="stackedFlags"/> wrote into the stack
+    /// image). Used only where the service returns normally.
+    /// </summary>
+    /// <param name="expectedReturnCs">The CS of the continuation the frame must return to.</param>
+    /// <param name="expectedReturnIp">The IP of the continuation the frame must return to.</param>
+    /// <param name="handler">The installed handler the service belongs to.</param>
+    /// <param name="invocation">The typed service implementation call; runs with the frame pushed.</param>
+    /// <param name="stackedFlags">Writes the service's flag results into the stacked FLAGS word,
+    /// the way the interpreted dispatch's <c>SetFlagOnInterruptStack</c> does.</param>
+    /// <returns>The service implementation's return value.</returns>
+    /// <exception cref="UnrecoverableException">The frame the service left does not return to the
+    /// expected continuation.</exception>
+    public T ServiceCall<T>(ushort expectedReturnCs, ushort expectedReturnIp,
+        IInterruptHandler handler, Func<T> invocation, Action<T> stackedFlags) =>
+        _serviceCalls.ServiceCallCore(expectedReturnCs, expectedReturnIp, invocation, stackedFlags,
+            handler as InterruptHandler);
+
+    /// <summary>
+    /// <see cref="ServiceCall{T}(ushort, ushort, IInterruptHandler, Func{T}, Action{T})"/> for a
+    /// typed service that has no entry bookkeeping: the printer selects this overload when the
+    /// bound service entry keeps the handler's entry hook off.
+    /// </summary>
+    public T ServiceCall<T>(ushort expectedReturnCs, ushort expectedReturnIp,
+        Func<T> invocation, Action<T> stackedFlags) =>
+        _serviceCalls.ServiceCallCore(expectedReturnCs, expectedReturnIp, invocation, stackedFlags, null);
+
+    /// <summary>
+    /// <see cref="ServiceCall{T}(ushort, ushort, IInterruptHandler, Func{T}, Action{T})"/> for a
+    /// service that returns no flag on the interrupt stack.
+    /// </summary>
+    public T ServiceCall<T>(ushort expectedReturnCs, ushort expectedReturnIp,
+        IInterruptHandler handler, Func<T> invocation) =>
+        ServiceCall(expectedReturnCs, expectedReturnIp, handler, invocation, _ => { });
+
+    /// <summary>
+    /// <see cref="ServiceCall{T}(ushort, ushort, Func{T}, Action{T})"/> for a service that returns
+    /// no flag on the interrupt stack.
+    /// </summary>
+    public T ServiceCall<T>(ushort expectedReturnCs, ushort expectedReturnIp,
+        Func<T> invocation) =>
+        ServiceCall(expectedReturnCs, expectedReturnIp, invocation, _ => { });
+
+    /// <summary>
+    /// <see cref="ServiceCall{T}(ushort, ushort, IInterruptHandler, Func{T}, Action{T})"/> for a
+    /// service with no return value.
+    /// </summary>
+    public void ServiceCall(ushort expectedReturnCs, ushort expectedReturnIp,
+        IInterruptHandler handler, Action invocation) {
+        ServiceCall<int>(expectedReturnCs, expectedReturnIp, handler,
+            () => { invocation(); return 0; }, _ => { });
+    }
+
+    /// <summary>
+    /// <see cref="ServiceCall{T}(ushort, ushort, Func{T}, Action{T})"/> for a service with no
+    /// return value.
+    /// </summary>
+    public void ServiceCall(ushort expectedReturnCs, ushort expectedReturnIp,
+        Action invocation) {
+        ServiceCall<int>(expectedReturnCs, expectedReturnIp,
+            () => { invocation(); return 0; }, _ => { });
+    }
+
+    /// <summary>
+    /// A typed service call that does not write the interrupt frame: IF is saved and cleared for
+    /// the call, SP is lowered by six around the handler's <see cref="InterruptHandler.OnInterruptEntry"/>
+    /// so the entry bookkeeping sees the stack pointer the frame would have left, and the
+    /// invocation runs frameless. Flag results stay plain outputs; no return address is checked.
+    /// </summary>
+    /// <param name="handler">The installed handler whose entry bookkeeping the call runs.</param>
+    /// <param name="invocation">The typed service implementation to call.</param>
+    /// <returns>The service implementation's return value.</returns>
+    public T ServiceCall<T>(IInterruptHandler handler, Func<T> invocation) =>
+        _serviceCalls.ServiceCallFramelessCore(handler as InterruptHandler, invocation);
+
+    /// <summary>
+    /// <see cref="ServiceCall{T}(IInterruptHandler, Func{T})"/> for a service with no return value.
+    /// </summary>
+    public void ServiceCall(IInterruptHandler handler, Action invocation) {
+        ServiceCall<int>(handler, () => { invocation(); return 0; });
+    }
+
+    /// <summary>
+    /// A terminating service call invoked directly by generated code
+    /// (<c>return TerminateCall(cs1, 0x0451, () => Dos.Terminate(AL))</c>): positions CS:IP at the
+    /// <c>int</c>'s return address so the implementation pushes the same frame bytes the
+    /// interpreted <c>int</c> pushed, then never returns to the call site - it halts or unwinds.
+    /// </summary>
+    /// <param name="expectedReturnCs">The segment the interpreted <c>int</c> frame returns to.</param>
+    /// <param name="expectedReturnIp">The offset the interpreted <c>int</c> frame returns to.</param>
+    /// <param name="invocation">The terminating service implementation to call.</param>
+    /// <returns>Never returns: the type only lets the call print as a method's returned action.</returns>
+    public Action TerminateCall(ushort expectedReturnCs, ushort expectedReturnIp,
+        Func<Action> invocation) =>
+        _serviceCalls.TerminateCall(expectedReturnCs, expectedReturnIp, invocation);
+
+    /// <summary>
+    /// A typed DOS EXEC-and-run call
+    /// (<c>(AX, flag1, DS, ES) = ExecChild(cs1, 0x0193, 0x21)</c>): the helper pushes the
+    /// <c>int</c> frame the interpreted call pushed, clears IF like interrupt entry, then invokes
+    /// the generated interrupt stub of the call's vector. The stub runs its dispatch, the DOS
+    /// callback loads and launches the child and the callback-moved CS:IP check jumps to the
+    /// observed child entry, which runs to its terminate; the termination restores this parent
+    /// and unwinds here through the pushed frame. A failed EXEC ran no child: the stub's own
+    /// <c>iret</c> pops the frame back and the service's carry/AX outputs are returned.
+    /// </summary>
+    /// <param name="expectedReturnCs">The segment the interpreted <c>int</c> frame returns to.</param>
+    /// <param name="expectedReturnIp">The offset the interpreted <c>int</c> frame returns to.</param>
+    /// <param name="vectorNumber">The interrupt vector whose generated stub the call runs.</param>
+    /// <returns>AX, the carry flag and DS/ES as the resumed parent leaves them.</returns>
+    /// <exception cref="UnrecoverableException">The EXEC vector had no generated stub or a
+    /// termination resumed at an address discovery did not observe.</exception>
+    public (ushort ax, bool carryFlag, ushort ds, ushort es) ExecChild(
+        ushort expectedReturnCs, ushort expectedReturnIp, byte vectorNumber) =>
+        _generatedCalls.RunExec(new SegmentedAddress(expectedReturnCs, expectedReturnIp),
+            () => _dosChildProcesses.ExecChild(expectedReturnCs, expectedReturnIp, vectorNumber));
+
+    /// <summary>Writes a carry result into the stacked FLAGS of a
+    /// <see cref="ServiceCall"/> frame.</summary>
+    protected void CarryOnInterruptStack(bool value) =>
+        Stack.SetFlagOnInterruptStack(Flags.Carry, value);
+
+    /// <inheritdoc cref="CarryOnInterruptStack" />
+    protected void ParityOnInterruptStack(bool value) =>
+        Stack.SetFlagOnInterruptStack(Flags.Parity, value);
+
+    /// <inheritdoc cref="CarryOnInterruptStack" />
+    protected void AuxiliaryOnInterruptStack(bool value) =>
+        Stack.SetFlagOnInterruptStack(Flags.Auxiliary, value);
+
+    /// <inheritdoc cref="CarryOnInterruptStack" />
+    protected void ZeroOnInterruptStack(bool value) =>
+        Stack.SetFlagOnInterruptStack(Flags.Zero, value);
+
+    /// <inheritdoc cref="CarryOnInterruptStack" />
+    protected void SignOnInterruptStack(bool value) =>
+        Stack.SetFlagOnInterruptStack(Flags.Sign, value);
+
+    /// <inheritdoc cref="CarryOnInterruptStack" />
+    protected void OverflowOnInterruptStack(bool value) =>
+        Stack.SetFlagOnInterruptStack(Flags.Overflow, value);
+
+    /// <summary>
+    /// Returns the installed interrupt handler of type <typeparamref name="THandler"/>.
+    /// </summary>
+    /// <typeparam name="THandler">The handler type.</typeparam>
+    /// <exception cref="UnrecoverableException">No handler of the type is installed.</exception>
+    internal THandler GetInterruptHandler<THandler>() where THandler : class, IInterruptHandler {
+        return Machine.InstalledInterruptHandlers.Handlers.Values.OfType<THandler>()
+            .FirstOrDefault() ?? throw FailAsUntested(
+                $"No installed interrupt handler of type {typeof(THandler).Name}");
+    }
+
+    /// <summary>
+    /// Performs an interrupt call to a handler of the generated program itself. The generated code
+    /// calls <paramref name="handler"/> directly because the observed vector target was the handler;
+    /// when the vector no longer points to <paramref name="handlerCs"/>:<paramref name="handlerIp"/>
+    /// the call cannot deliver that handler and fails as untested. Otherwise the same
+    /// pushed-FLAGS / cleared-IF / pushed-return-address frame as
+    /// <see cref="InterruptCall(ushort, ushort, byte)"/> applies.
+    /// </summary>
+    /// <param name="expectedReturnCs">The expected value of the CS register after the interrupt call.</param>
+    /// <param name="expectedReturnIp">The expected value of the IP register after the interrupt call.</param>
+    /// <param name="vectorNumber">The vector number to call for the interrupt.</param>
+    /// <param name="handlerCs">The CS of the handler entry the vector must point to.</param>
+    /// <param name="handlerIp">The IP of the handler entry the vector must point to.</param>
+    /// <param name="handler">The generated method of the handler, executed as part of the interrupt call.</param>
+    /// <exception cref="UnrecoverableException">If the interrupt vector no longer points to the handler.</exception>
+    public void InterruptCall(ushort expectedReturnCs, ushort expectedReturnIp, byte vectorNumber,
+        ushort handlerCs, ushort handlerIp, Func<int, Action> handler) {
+        SegmentedAddress target = Machine.InterruptVectorTable[vectorNumber];
+        if (target.Segment != handlerCs || target.Offset != handlerIp) {
+            throw FailAsUntested($"Interrupt vector 0x{vectorNumber:X2} points to {target}, not to the handler {handlerCs:X4}:{handlerIp:X4} the generated code calls");
+        }
+        ExecuteInterruptCall(expectedReturnCs, expectedReturnIp, handlerCs, handler, NoRedirectedReturns);
     }
 
     /// <summary>
@@ -730,8 +1675,7 @@ public class CSharpOverrideHelper {
     /// <param name="faultingInstructionIp">The IP of the instruction that faulted, pushed as the return offset.</param>
     /// <param name="target">The fault handler address resolved through the interrupt vector table.</param>
     public void EnterCpuFaultHandler(ushort faultingInstructionCs, ushort faultingInstructionIp, SegmentedAddress target) {
-        Stack.Push16(State.Flags.FlagRegister16);
-        Stack.PushSegmentedAddress(new SegmentedAddress(faultingInstructionCs, faultingInstructionIp));
+        Stack.PushInterruptFrame(new SegmentedAddress(faultingInstructionCs, faultingInstructionIp));
         InterruptFlag = false;
         CS = target.Segment;
         IP = target.Offset;
@@ -744,17 +1688,37 @@ public class CSharpOverrideHelper {
     /// <param name="faultCs">The CS of the faulting instruction.</param>
     /// <param name="faultIp">The IP of the faulting instruction.</param>
     /// <param name="targets">The list of fault handler targets to match against the live IVT.</param>
+    /// <param name="resumeTargets">The addresses discovery observed this fault resuming at; the
+    /// return action fails as untested when the handler leaves control anywhere else.</param>
     /// <returns>The return action from the matching handler partition.</returns>
     /// <exception cref="UnrecoverableException">Thrown when no target matches the live IVT handler.</exception>
-    public Action DispatchCpuFault(CpuException exception, ushort faultCs, ushort faultIp, IReadOnlyList<CpuFaultTarget> targets) {
+    public Action DispatchCpuFault(CpuException exception, ushort faultCs, ushort faultIp,
+        IReadOnlyList<CpuFaultTarget> targets, SegmentedAddress[] resumeTargets) {
         SegmentedAddress handler = _interruptVectorTable[exception.InterruptVector];
         foreach (CpuFaultTarget target in targets) {
             if (target.Handler == handler) {
                 EnterCpuFaultHandler(faultCs, faultIp, handler);
-                return target.Invoke();
+                Action resume = target.Invoke();
+                return () => {
+                    resume();
+                    VerifyObservedFaultResume(faultCs, faultIp, handler, resumeTargets);
+                };
             }
         }
         throw FailAsUntested($"Untested CPU fault target {handler} at {faultCs:X4}:{faultIp:X4}");
+    }
+
+    /// <summary>Fails as untested when the fault handler's return left control at an address
+    /// discovery did not observe the fault resuming at.</summary>
+    private void VerifyObservedFaultResume(ushort faultCs, ushort faultIp, SegmentedAddress handler,
+        SegmentedAddress[] resumeTargets) {
+        SegmentedAddress landedAddress = State.IpSegmentedAddress;
+        foreach (SegmentedAddress target in resumeTargets) {
+            if (target == landedAddress) {
+                return;
+            }
+        }
+        throw FailAsUntested($"The fault at {faultCs:X4}:{faultIp:X4} through {handler} resumed at {landedAddress}, which discovery did not observe it resuming on");
     }
 
     /// <summary>
@@ -771,55 +1735,46 @@ public class CSharpOverrideHelper {
         return functionInformation.FunctionOverride;
     }
 
-    private void ExecuteCallEnsuringSameStack(ushort expectedReturnCs, ushort expectedReturnIp,
-        ushort targetCs, Func<int, Action> function, Action action) {
-        uint expectedStackAddress = State.StackPhysicalAddress;
-        // CS is set to the callee's segment for the duration of the call: this is the segment the emulated
-        // CPU runs in while inside the callee, so reads of CS (e.g. a "push CS" idiom) observe the right value.
-        // For near calls targetCs equals expectedReturnCs so CS is unchanged. IP is set to the expected return
-        // offset as a fallback for the chain below; generated code never reads State.IP mid-call
-        // (CheckExternalEvents takes the offset explicitly), and the callee's return action overwrites CS:IP
-        // with the actual return address before the chain runs.
-        State.CS = targetCs;
-        State.IP = expectedReturnIp;
-        SegmentedAddress expectedReturn = new SegmentedAddress(expectedReturnCs, expectedReturnIp);
-        ExecuteCallConsumingUnwindTo(function, action, expectedReturn);
-        Machine.CfgCpu.FunctionHandlerInUse.RunOverrideChain(
-            new CSharpCallChainCaller(this, expectedReturn, expectedStackAddress), null);
+    private static readonly SegmentedAddress[] NoRedirectedReturns = [];
+
+    /// <summary>
+    /// Whether generated code may only run the detours before return and hardware interrupt handlers that
+    /// discovery observed (<see langword="true"/>) or any override registered there
+    /// (<see langword="false"/>). Registration copies it into
+    /// <see cref="FunctionInformation.ForbidsInterpreterFallback"/>, which
+    /// <see cref="FunctionHandler"/> reads because it cannot see the helper, and each call reads it
+    /// again. A subclass must return its final value before it registers functions. The base
+    /// implementation keeps the permissive chain for hand-written overrides; a generated program
+    /// overrides it so unobserved detours and unobserved handler deliveries fail as untested.
+    /// </summary>
+    protected virtual bool ObservedTransfersOnly => false;
+
+    /// <summary>
+    /// Arms the detours before return discovery observed for the call site expecting to return to
+    /// <paramref name="expectedReturn"/>, for every callee of that site. A landing accepted by an
+    /// enclosing in-flight call unwinds to that call; another unobserved registered override fails
+    /// as untested.
+    /// </summary>
+    protected void DefineDetoursBeforeReturn(SegmentedAddress expectedReturn, Func<int, Action>?[] callees, params DetourBeforeReturn[] detours) {
+        _generatedCalls.DefineDetoursBeforeReturn(expectedReturn, callees, detours);
     }
 
     /// <summary>
-    /// Runs a dispatch started by a call and consumes an unwind that landed on the call's expected return
-    /// address, which is how code that unwinds its own call stack frame returns. Any other unwind is not
-    /// this call's return, so it keeps propagating towards the frame that can interpret it.
+    /// Runs <paramref name="function"/> at its primary entry with a fresh jump dispatcher whose jump stack starts
+    /// at <paramref name="function"/>, so a jump back into it loops instead of recursing.
     /// </summary>
-    /// <param name="function">Starting point of the dispatch in the jump dispatcher.</param>
-    /// <param name="action">Dispatch to run.</param>
-    /// <param name="expectedReturn">Address the call that started the dispatch expects to return to.</param>
-    private void ExecuteCallConsumingUnwindTo(Func<int, Action> function, Action action, SegmentedAddress expectedReturn) {
-        try {
-            ExecuteCall(function, action);
-        } catch (CallStackUnwindException exception) when (exception.Target == expectedReturn) {
-            // The unwound code already left CS:IP at the expected return address, so the validation loop
-            // of the surrounding call sees the expected return and does not run.
-        }
-    }
-
-    /// <summary>
-    /// Executes the given action with the specified function as starting point in the jump dispatcher.
-    /// </summary>
-    /// <param name="function">The function to set as starting point in the jump dispatcher.</param>
-    /// <param name="action">The action to execute.</param>
+    /// <param name="function">The function to run. Its delegate is entered at load offset 0; secondary-entry delegates
+    /// ignore the argument.</param>
     /// <remarks>
-    /// This method temporarily replaces the current jump dispatcher with a new instance that has the specified function
-    /// as its starting point. After the action has been executed, the original jump dispatcher is restored.
+    /// This method temporarily replaces the current jump dispatcher. After the function has been executed,
+    /// the original jump dispatcher is restored.
     /// </remarks>
-    private void ExecuteCall(Func<int, Action> function, Action action) {
+    private void ExecuteCall(Func<int, Action> function) {
         JumpDispatcher currentJumpDispatcher = JumpDispatcher;
         // Ensure the jump dispatcher has the function we are calling as starting point
         JumpDispatcher = JumpDispatcher.CreateNew(function);
         try {
-            action.Invoke();
+            function.Invoke(0).Invoke();
         } finally {
             // Restored even when the call throws (e.g. an unwind to an outer frame), so an exception leaves
             // the dispatcher as it found it.
@@ -839,7 +1794,7 @@ public class CSharpOverrideHelper {
             MemoryUtils.ToPhysicalAddress(
                 segment,
                 offset),
-            _ => renamedOverride.Invoke().Invoke()
+            (_, _) => renamedOverride.Invoke().Invoke()
             , false);
         EmulatorBreakpointsManager.ToggleBreakPoint(breakPoint, true);
     }
@@ -856,7 +1811,7 @@ public class CSharpOverrideHelper {
             MemoryUtils.ToPhysicalAddress(
                 segment,
                 offset),
-            _ => action.Invoke()
+            (_, _) => action.Invoke()
             , false);
         EmulatorBreakpointsManager.ToggleBreakPoint(breakPoint, true);
     }
@@ -871,7 +1826,7 @@ public class CSharpOverrideHelper {
         AddressBreakPoint breakPoint = new(
             BreakPointType.MEMORY_WRITE,
             MemoryUtils.ToPhysicalAddress(segment, offset),
-            _ => action.Invoke()
+            (_, _) => action.Invoke()
             , false);
         EmulatorBreakpointsManager.ToggleBreakPoint(breakPoint, true);
     }
@@ -886,7 +1841,7 @@ public class CSharpOverrideHelper {
         AddressBreakPoint breakPoint = new(
             BreakPointType.MEMORY_READ,
             MemoryUtils.ToPhysicalAddress(segment, offset),
-            _ => action.Invoke()
+            (_, _) => action.Invoke()
             , false);
         EmulatorBreakpointsManager.ToggleBreakPoint(breakPoint, true);
     }
@@ -967,6 +1922,26 @@ public class CSharpOverrideHelper {
     }
 
     /// <summary>
+    /// Verifies the signatures of a straight-line run of speculative instructions, checked in memory
+    /// order before the first instruction of the run executes. The generator emits this instead of one
+    /// <see cref="VerifySpeculativeEntryOrFail"/> per instruction when it proves nothing between the run
+    /// entry and a later instruction can change the run's bytes or leave the run. The failure message
+    /// names the first instruction whose bytes differ, so a mid-run mutation is reported at the
+    /// instruction that actually changed.
+    /// </summary>
+    /// <param name="segment">The segment of the run's first instruction.</param>
+    /// <param name="offset">The offset of the run's first instruction.</param>
+    /// <param name="runSignatures">The signature of each instruction of the run, in memory order;
+    /// each signature's length is its instruction's length in bytes.</param>
+    /// <exception cref="UnrecoverableException">Thrown when memory at any instruction of the run does not match its expected signature.</exception>
+    public void VerifySpeculativeRunOrFail(ushort segment, ushort offset, byte?[][] runSignatures) {
+        foreach (byte?[] signature in runSignatures) {
+            VerifySpeculativeEntryOrFail(segment, offset, signature);
+            offset = (ushort)(offset + signature.Length);
+        }
+    }
+
+    /// <summary>
     /// Throws an exception if the given value is not one of the possible values.
     /// </summary>
     /// <param name="value">The value to check for support.</param>
@@ -985,6 +1960,14 @@ public class CSharpOverrideHelper {
     /// <param name="expectedReturnCs">The excepted value of the CS register after the interruption is done.</param>
     /// <param name="expectedReturnIp">The excepted value of the IP register after the interruption is done</param>
     public void CheckExternalEvents(ushort expectedReturnCs, ushort expectedReturnIp) {
+        // Like the interpreter after iret, check again at the same address each time a handler returns.
+        bool interruptTaken;
+        do {
+            interruptTaken = CheckExternalEventsOnce(expectedReturnCs, expectedReturnIp);
+        } while (interruptTaken);
+    }
+
+    private bool CheckExternalEventsOnce(ushort expectedReturnCs, ushort expectedReturnIp) {
         if (!State.IsRunning) {
             Exit();
         }
@@ -995,15 +1978,40 @@ public class CSharpOverrideHelper {
         // events (e.g. the PIT raising IRQ0), then deliver a pending PIC interrupt. Without this, queued
         // UI/headless input and external hardware interrupts would never reach generated code.
         Machine.EmulatorBreakpointsManager.CheckCpuCycleBreakPoints();
-        Machine.InputEventHub.ProcessAllPendingInputEvents();
-        Machine.EmulationLoopScheduler.ProcessEvents();
-        if (!InterruptFlag) {
-            return;
+        if (!_interruptGate.IsDeliveryHeld) {
+            // Under a delivery hold (HardwareInterruptGate.HoldDelivery) input and device events are left pending as well,
+            // so this code sees the same absence of events as a caller that runs CfgCpu.ExecuteNext itself.
+            Machine.InputEventHub.ProcessAllPendingInputEvents();
+            Machine.EmulationLoopScheduler.ProcessEvents();
         }
-        byte? vectorNumber = _dualPic.ComputeVectorNumber();
-        if (vectorNumber != null) {
-            InterruptCall(expectedReturnCs, expectedReturnIp, vectorNumber.Value);
+        if (!InterruptFlag || !_interruptGate.MustAsk
+            || _interruptGate.AcceptInterrupt(new SegmentedAddress(expectedReturnCs, expectedReturnIp)) is not { } vectorNumber) {
+            return false;
         }
+        State.IsHalted = false;
+        SegmentedAddress target = Machine.InterruptVectorTable[vectorNumber];
+        Func<int, Action> function = HardwareInterruptFunction(vectorNumber, target);
+        ExecuteInterruptCall(expectedReturnCs, expectedReturnIp, target.Segment, function, NoRedirectedReturns);
+        return true;
+    }
+
+    /// <summary>
+    /// Resolves the function a hardware interrupt on <paramref name="vectorNumber"/> invokes when its IVT
+    /// entry points at <paramref name="target"/>. The base implementation accepts any override registered
+    /// at <paramref name="target"/>, except that a delivery under <see cref="ObservedTransfersOnly"/>
+    /// fails as untested; a generated program that observed deliveries overrides it with a switch over
+    /// the (vector, handler) pairs discovery observed.
+    /// </summary>
+    /// <param name="vectorNumber">The interrupt vector the PIC raised.</param>
+    /// <param name="target">The address the vector's IVT entry holds.</param>
+    /// <exception cref="UnrecoverableException">No override is registered at <paramref name="target"/>,
+    /// or <see cref="ObservedTransfersOnly"/> rejects the delivery.</exception>
+    protected virtual Func<int, Action> HardwareInterruptFunction(byte vectorNumber, SegmentedAddress target) {
+        if (ObservedTransfersOnly) {
+            throw FailAsUntested($"Hardware interrupt 0x{vectorNumber:X2} targets {target}, which discovery did not observe as a handler of that vector");
+        }
+        return SearchFunctionOverride(target)
+            ?? throw FailAsUntested($"Could not find an override at address {target}");
     }
 
     /// <summary>
@@ -1011,7 +2019,7 @@ public class CSharpOverrideHelper {
     /// </summary>
     /// <param name="vectorNumber">The vector number to call</param>
     public void Interrupt(byte vectorNumber) {
-        _callbackHandler.RunFromOverriden(vectorNumber);
+        _callbackHandler.Run(vectorNumber);
     }
 
     /// <summary>
@@ -1027,7 +2035,7 @@ public class CSharpOverrideHelper {
             }
             int callback = i;
             DefineFunction(handlerAddress.Segment, handlerAddress.Offset, (offset) => {
-                _callbackHandler.RunFromOverriden(callback);
+                _callbackHandler.Run(callback);
 
                 return InterruptRet();
             }, false, $"provided_interrupt_handler_{ConvertUtils.ToHex(i)}");
@@ -1109,6 +2117,50 @@ public class CSharpOverrideHelper {
     }
 
     /// <summary>
+    /// Performs unsigned 16-bit multiplication.
+    /// </summary>
+    /// <param name="value1">The 16-bit multiplicand (AX).</param>
+    /// <param name="value2">The 16-bit multiplier.</param>
+    /// <returns>A tuple containing the 16-bit low half (AX) and 16-bit high half (DX) of the 32-bit product.</returns>
+    public (ushort Low, ushort High) Mul16(ushort value1, ushort value2) {
+        uint result = Alu16.Mul(value1, value2);
+        return ((ushort)result, (ushort)(result >> 16));
+    }
+
+    /// <summary>
+    /// Performs unsigned 32-bit multiplication.
+    /// </summary>
+    /// <param name="value1">The 32-bit multiplicand (EAX).</param>
+    /// <param name="value2">The 32-bit multiplier.</param>
+    /// <returns>A tuple containing the 32-bit low half (EAX) and 32-bit high half (EDX) of the 64-bit product.</returns>
+    public (uint Low, uint High) Mul32(uint value1, uint value2) {
+        ulong result = Alu32.Mul(value1, value2);
+        return ((uint)result, (uint)(result >> 32));
+    }
+
+    /// <summary>
+    /// Performs signed 16-bit multiplication.
+    /// </summary>
+    /// <param name="value1">The 16-bit signed multiplicand (AX).</param>
+    /// <param name="value2">The 16-bit signed multiplier.</param>
+    /// <returns>A tuple containing the 16-bit low half (AX) and 16-bit high half (DX) of the 32-bit product as unsigned register bits.</returns>
+    public (ushort Low, ushort High) IMul16(short value1, short value2) {
+        int result = Alu16.Imul(value1, value2);
+        return (unchecked((ushort)result), unchecked((ushort)(result >> 16)));
+    }
+
+    /// <summary>
+    /// Performs signed 32-bit multiplication.
+    /// </summary>
+    /// <param name="value1">The 32-bit signed multiplicand (EAX).</param>
+    /// <param name="value2">The 32-bit signed multiplier.</param>
+    /// <returns>A tuple containing the 32-bit low half (EAX) and 32-bit high half (EDX) of the 64-bit product as unsigned register bits.</returns>
+    public (uint Low, uint High) IMul32(int value1, int value2) {
+        long result = Alu32.Imul(value1, value2);
+        return (unchecked((uint)result), unchecked((uint)(result >> 32)));
+    }
+
+    /// <summary>
     /// Reads a byte from an I/O port, like the <c>in</c> instruction.
     /// </summary>
     /// <param name="port">The I/O port to read from.</param>
@@ -1151,6 +2203,56 @@ public class CSharpOverrideHelper {
     public void Out32(ushort port, uint value) => Machine.IoPortDispatcher.WriteDWord(port, value);
 
     /// <summary>
+    /// Index of the lowest set bit of a word, like the <c>bsf</c> instruction.
+    /// </summary>
+    /// <param name="value">The value to scan.</param>
+    /// <returns>The bit index (0-15) of the lowest set bit.</returns>
+    public ushort BitScanForward16(ushort value) => (ushort)BitOperations.TrailingZeroCount(value);
+
+    /// <summary>
+    /// Index of the lowest set bit of a double word, like the <c>bsf</c> instruction.
+    /// </summary>
+    /// <param name="value">The value to scan.</param>
+    /// <returns>The bit index (0-31) of the lowest set bit.</returns>
+    public uint BitScanForward32(uint value) => (uint)BitOperations.TrailingZeroCount(value);
+
+    /// <summary>
+    /// Index of the highest set bit of a word, like the <c>bsr</c> instruction.
+    /// </summary>
+    /// <param name="value">The value to scan.</param>
+    /// <returns>The bit index (0-15) of the highest set bit.</returns>
+    public ushort BitScanReverse16(ushort value) => (ushort)BitOperations.Log2(value);
+
+    /// <summary>
+    /// Index of the highest set bit of a double word, like the <c>bsr</c> instruction.
+    /// </summary>
+    /// <param name="value">The value to scan.</param>
+    /// <returns>The bit index (0-31) of the highest set bit.</returns>
+    public uint BitScanReverse32(uint value) => (uint)BitOperations.Log2(value);
+
+    /// <summary>
+    /// Checks that a 16-bit signed index lies within [lower, upper], like the <c>bound</c> instruction.
+    /// </summary>
+    /// <exception cref="CpuBoundRangeExceededException">The index is outside the bounds.</exception>
+    public void CheckBound(short index, short lower, short upper) {
+        if (index < lower || index > upper) {
+            throw new CpuBoundRangeExceededException(
+                $"BOUND check failed: index={index}, lower={lower}, upper={upper}.");
+        }
+    }
+
+    /// <summary>
+    /// Checks that a 32-bit signed index lies within [lower, upper], like the <c>bound</c> instruction.
+    /// </summary>
+    /// <exception cref="CpuBoundRangeExceededException">The index is outside the bounds.</exception>
+    public void CheckBound(int index, int lower, int upper) {
+        if (index < lower || index > upper) {
+            throw new CpuBoundRangeExceededException(
+                $"BOUND check failed: index={index}, lower={lower}, upper={upper}.");
+        }
+    }
+
+    /// <summary>
     /// Halt the program.
     /// </summary>
     /// <returns>An <see cref="Action"/> that exits the program.</returns>
@@ -1166,49 +2268,4 @@ public class CSharpOverrideHelper {
         throw new HaltRequestedException();
     }
 
-    /// <summary>C# code that called <c>NearCall</c>, <c>FarCall</c> or <c>InterruptCall</c> and waits for
-    /// the chain to come back to the address that call expects to return to.</summary>
-    private sealed class CSharpCallChainCaller : IOverrideChainCaller {
-        private readonly CSharpOverrideHelper _helper;
-        private readonly SegmentedAddress _expectedReturn;
-        private readonly uint _expectedStackAddress;
-
-        /// <summary>Creates the caller waiting for a call that expects to return to
-        /// <paramref name="expectedReturn"/>, started with the stack at <paramref name="expectedStackAddress"/>.</summary>
-        /// <param name="helper">Helper that executed the call.</param>
-        /// <param name="expectedReturn">Address the call expects to return to.</param>
-        /// <param name="expectedStackAddress">Stack address before the call.</param>
-        public CSharpCallChainCaller(CSharpOverrideHelper helper, SegmentedAddress expectedReturn, uint expectedStackAddress) {
-            _helper = helper;
-            _expectedReturn = expectedReturn;
-            _expectedStackAddress = expectedStackAddress;
-        }
-
-        /// <inheritdoc />
-        public SegmentedAddress? ExpectedReturnAddress => _expectedReturn;
-
-        /// <inheritdoc />
-        public bool ContinuesAtExpectedReturn => true;
-
-        /// <inheritdoc />
-        public bool RunOverride(FunctionInformation function, Func<int, Action> functionOverride) {
-            if (_helper._loggerService.IsEnabled(LogLevel.Warning)) {
-                SegmentedAddress actualReturn = _helper.State.IpSegmentedAddress;
-                uint actualStackAddress = _helper.State.StackPhysicalAddress;
-                _helper._loggerService.LogWarning(
-                    "The original code is trying to jump via call stack modification. Expected to return at: {ExpectedReturn} but actually returning to: {ActualReturn} Stack address before: {ExpectedStackAddress} Stack address after: {ActualStackAddress} Found {FunctionName} there. Calling it.",
-                    _expectedReturn, actualReturn, _expectedStackAddress, actualStackAddress, function.Name);
-            }
-
-            // A consumed unwind leaves CS:IP at the expected return, so the next step of the chain ends it.
-            _helper.ExecuteCallConsumingUnwindTo(functionOverride,
-                () => functionOverride.Invoke(0).Invoke(), _expectedReturn);
-            return false;
-        }
-
-        /// <inheritdoc />
-        public void OnMachineStopped() {
-            _helper.Exit();
-        }
-    }
 }

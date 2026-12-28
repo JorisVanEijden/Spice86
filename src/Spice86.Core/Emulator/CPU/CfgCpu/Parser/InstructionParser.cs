@@ -95,8 +95,8 @@ public class InstructionParser {
         _parsingTools = new(memory, state, idAllocator);
         _aluOperationParser = new(_parsingTools);
         _bcdAdjustParser = new(_parsingTools);
-        _bitScanBsfParser = new(_parsingTools, InstructionOperation.BSF, "BitScanForward");
-        _bitScanBsrParser = new(_parsingTools, InstructionOperation.BSR, "BitScanReverse");
+        _bitScanBsfParser = new(_parsingTools, InstructionOperation.BSF, BitScanDirection.Forward);
+        _bitScanBsrParser = new(_parsingTools, InstructionOperation.BSR, BitScanDirection.Reverse);
         _bitTestImmediateParser = new BitTestImmediateParser(_parsingTools);
         _bitTestRmParser = new(_parsingTools);
         _boundParser = new(_parsingTools);
@@ -174,6 +174,9 @@ public class InstructionParser {
         ParsingContext context = new(address, opcodeField, prefixes);
         try {
             CfgInstruction parsed = ParseCfgInstruction(context);
+            if (SsWriteDetectorVisitor.WritesSs(parsed.ExecutionAst)) {
+                AddInterruptShadow(parsed);
+            }
             ValidateLockPrefix(parsed, prefixes);
             if (!parsed.IsBlockTerminator && parsed.StaticSuccessorAddresses.Count == 0) {
                 // Common case, falltrough to the next instruction in memory.
@@ -187,6 +190,19 @@ public class InstructionParser {
             // through the same invalid-node machinery as other invalid opcodes instead of crashing the decode.
             return BuildInvalidInstruction(address, prefixes, opcodeField, new CpuInvalidOpcodeException($"Invalid group index at {address}"));
         }
+    }
+
+    /// <summary>
+    /// Makes an instruction that writes SS start the interrupt shadow, right before it moves IP.
+    /// </summary>
+    private void AddInterruptShadow(CfgInstruction instruction) {
+        if (instruction.ExecutionAst is not BlockNode { Statements: [.., MoveIpNextNode moveIp] } root) {
+            throw new InvalidOperationException(
+                $"The instruction at {instruction.Address} writes SS, but its execution AST does not end by moving IP");
+        }
+        SetInterruptShadowNode setInterruptShadow = _parsingTools.AstBuilder.Flag.SetInterruptShadowing();
+        instruction.AttachAsts(instruction.DisplayAst,
+            new BlockNode([.. root.Statements.SkipLast(1), setInterruptShadow, moveIp]));
     }
 
     private CfgInstruction BuildInvalidInstruction(SegmentedAddress address, List<InstructionPrefix> prefixes,
@@ -352,8 +368,8 @@ public class InstructionParser {
         _handlers[0xD7] = _xlatParser.Parse;
 
         // FPU escapes (0xD8-0xDF): only D9, DB, DD have partial support
-        _handlers[0xD9] = ctx => _fpuParser.ParseFpuStoreWordGroup7(ctx, 0x37F, InstructionOperation.FNSTCW);
-        _handlers[0xDB] = _fpuParser.ParseFnInitModRmE3;
+        _handlers[0xD9] = _fpuParser.ParseControlWord;
+        _handlers[0xDB] = _fpuParser.ParseControl;
         _handlers[0xDD] = ctx => _fpuParser.ParseFpuStoreWordGroup7(ctx, 0xFF, InstructionOperation.FNSTSW);
 
         // LOOP/JCXZ + IN/OUT imm
@@ -433,8 +449,8 @@ public class InstructionParser {
     private void PopulateIncDecPushPopRegHandlers() {
         for (int reg = 0; reg < 8; reg++) {
             int capturedReg = reg;
-            _handlers[0x40 + reg] = ctx => _registerOpParser.ParseIncDecReg(ctx, regIndex: capturedReg, aluOperation: "Inc", displayOp: InstructionOperation.INC);
-            _handlers[0x48 + reg] = ctx => _registerOpParser.ParseIncDecReg(ctx, regIndex: capturedReg, aluOperation: "Dec", displayOp: InstructionOperation.DEC);
+            _handlers[0x40 + reg] = ctx => _registerOpParser.ParseIncDecReg(ctx, regIndex: capturedReg, aluOperation: AluOperation.Inc, displayOp: InstructionOperation.INC);
+            _handlers[0x48 + reg] = ctx => _registerOpParser.ParseIncDecReg(ctx, regIndex: capturedReg, aluOperation: AluOperation.Dec, displayOp: InstructionOperation.DEC);
             _handlers[0x50 + reg] = ctx => _registerOpParser.ParsePushReg(ctx, regIndex: capturedReg);
             _handlers[0x58 + reg] = ctx => _registerOpParser.ParsePopReg(ctx, regIndex: capturedReg);
         }
@@ -579,10 +595,10 @@ public class InstructionParser {
     /// mid3 selects SHLD(4)/SHRD(5), lo3=4 → IMM8, lo3=5 → CL.
     /// </summary>
     private void PopulateDoubleShiftHandlers() {
-        _handlers0F[0xA4] = ctx => _shxdRmParser.Parse(ctx, "Shld", InstructionOperation.SHLD, useImm8: true);
-        _handlers0F[0xA5] = ctx => _shxdRmParser.Parse(ctx, "Shld", InstructionOperation.SHLD, useImm8: false);
-        _handlers0F[0xAC] = ctx => _shxdRmParser.Parse(ctx, "Shrd", InstructionOperation.SHRD, useImm8: true);
-        _handlers0F[0xAD] = ctx => _shxdRmParser.Parse(ctx, "Shrd", InstructionOperation.SHRD, useImm8: false);
+        _handlers0F[0xA4] = ctx => _shxdRmParser.Parse(ctx, AluOperation.Shld, InstructionOperation.SHLD, useImm8: true);
+        _handlers0F[0xA5] = ctx => _shxdRmParser.Parse(ctx, AluOperation.Shld, InstructionOperation.SHLD, useImm8: false);
+        _handlers0F[0xAC] = ctx => _shxdRmParser.Parse(ctx, AluOperation.Shrd, InstructionOperation.SHRD, useImm8: true);
+        _handlers0F[0xAD] = ctx => _shxdRmParser.Parse(ctx, AluOperation.Shrd, InstructionOperation.SHRD, useImm8: false);
     }
 
     /// <summary>

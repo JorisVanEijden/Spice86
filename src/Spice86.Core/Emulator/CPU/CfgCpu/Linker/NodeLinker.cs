@@ -52,16 +52,17 @@ public class NodeLinker : InstructionReplacer {
     private ICfgNode LinkRetInstruction(InstructionSuccessorType linkToNextType, CfgInstruction returnInstruction, ICfgNode next) {
         ICfgNode resolvedForRet = LinkCfgInstructionWithType(linkToNextType, returnInstruction, next);
         // Link the call instruction now that ret target is known
-        CfgInstruction? callInstruction = returnInstruction.CurrentCorrespondingCallInstruction;
-        returnInstruction.CurrentCorrespondingCallInstruction = null;
-        if (callInstruction == null) {
+        CorrespondingCall? correspondingCall = returnInstruction.CurrentCorrespondingCall;
+        returnInstruction.CurrentCorrespondingCall = null;
+        if (correspondingCall == null) {
             // No call associated with this ret. Nothing to do.
             return resolvedForRet;
         }
-        InstructionSuccessorType type = ComputeSuccessorTypeForRet(callInstruction, next);
+        CfgInstruction callInstruction = correspondingCall.Value.Call;
         if (!callInstruction.IsCall) {
             callInstruction.IncreaseMaxSuccessorsCount(next.Address);
         }
+        InstructionSuccessorType type = correspondingCall.Value.Type;
         // call->next is bookkeeping only, do not return the resolved value
         LinkCfgInstructionWithType(type, callInstruction, next);
         return resolvedForRet;
@@ -175,14 +176,6 @@ public class NodeLinker : InstructionReplacer {
         return selectorNode;
     }
 
-    private InstructionSuccessorType ComputeSuccessorTypeForRet(CfgInstruction call, ICfgNode nextAfterRet) {
-        if (call.NextInMemoryAddress32.ToSegmentedAddress() != nextAfterRet.Address) {
-            // Instruction executed after ret is not the next instruction in memory from the call.
-            return InstructionSuccessorType.CallToMisalignedReturn;
-        }
-        return InstructionSuccessorType.CallToReturn;
-    }
-
     private void LinkSelectorNode(SelectorNode current, ICfgNode next) {
         if (next is CfgInstruction nextCfgInstruction) {
             Dictionary<Signature, CfgInstruction> successors = current.SuccessorsPerSignature;
@@ -214,6 +207,7 @@ public class NodeLinker : InstructionReplacer {
         // Carry the speculative-wiring provenance too, so the replacement instruction keeps the ability
         // to have those edges re-typed by a later observed link.
         newInstruction.SpeculativelyWiredSuccessors.UnionWith(oldInstruction.SpeculativelyWiredSuccessors);
+        newInstruction.ReturnJumpTargets.UnionWith(oldInstruction.ReturnJumpTargets);
     }
 
     private void AttachToNext(ICfgNode current, ICfgNode next) {
@@ -313,7 +307,7 @@ public class NodeLinker : InstructionReplacer {
 
         // Boundary path: close currentBlock and place next.
         CompleteBlockDiscovery(currentBlock);
-        AssignBlockForNext(next);
+        StartBlockAt(next);
     }
 
     /// <summary>
@@ -370,17 +364,17 @@ public class NodeLinker : InstructionReplacer {
     }
 
     /// <summary>
-    /// Places <paramref name="next"/> in a block: opens a fresh one if it has none,
-    /// or splits its existing block when the new edge targets an interior node.
-    /// No-op when <paramref name="next"/> is already the entry of its block.
+    /// Makes <paramref name="node"/> the entry of its block: opens a fresh block if it has none,
+    /// or splits its existing block when it is an interior node.
+    /// No-op when <paramref name="node"/> is already the entry of its block.
     /// </summary>
-    private void AssignBlockForNext(ICfgNode next) {
-        if (next.ContainingBlock is null) {
-            OpenBlock(next);
+    internal void StartBlockAt(ICfgNode node) {
+        if (node.ContainingBlock is null) {
+            OpenBlock(node);
             return;
         }
-        if (!next.Equals(next.ContainingBlock.Entry)) {
-            SplitBlock(next.ContainingBlock, next.ContainingBlock.IndexOf(next), completePrefixDiscovery: true);
+        if (!node.Equals(node.ContainingBlock.Entry)) {
+            SplitBlock(node.ContainingBlock, node.ContainingBlock.IndexOf(node), completePrefixDiscovery: true);
         }
     }
 

@@ -1,210 +1,282 @@
 # C# Code Generator
 
-Turns a discovered CFG (control flow graph) into a compilable C# override class that replaces the emulated assembly at runtime.
+Turns a discovered CFG (control flow graph) into a compilable C# override class that replaces the
+emulated assembly at runtime. [codegenIdioms.md](codegenIdioms.md) shows small ASM programs and the
+C# the generator produces for them.
 
 ## What it does
 
-After Spice86 runs a DOS program, it has a complete CFG of every instruction that executed. The generator takes that graph and produces a `.cs` file where each function partition becomes a C# method - gotos instead of jumps, method calls instead of `CALL`, typed register access instead of raw bytes.
+After Spice86 runs a DOS program, it has a complete CFG of every instruction that executed. The
+generator takes that graph and produces a set of `.cs` files where each function partition becomes
+a C# method: gotos instead of jumps, method calls instead of `CALL`, typed register access instead
+of raw bytes.
 
-## Pipeline overview
+The generated code is exact about what was observed and loud about what was not: it reproduces the
+behaviour discovery saw, and throws `FailAsUntested` on any path discovery never took.
+
+## Non-goals
+
+Generated C# is not expected to trigger emulator or debugger breakpoints. Matching the
+interpreter's breakpoint delivery, count, order or debugger-visible register snapshots is not a
+correctness requirement. Diagnostic bookkeeping such as the dispatcher's last-port fields is also
+outside the generated-code contract. A device operation, including a recognized packed VGA word
+write, may bypass that bookkeeping when it preserves the behavior the emulated program depends on.
+
+This does not relax program semantics: register and flag results, memory and device effects,
+hardware interrupts and scheduled events still matter.
+
+## Pipeline
 
 `CfgCSharpGenerator.Generate` runs these stages:
 
-```mermaid
-flowchart TD
-    program["CfgPartitionedProgram<br/>partitions of the discovered CFG"]
-    analysis["GeneratorAnalysis<br/>names for partitions and nodes, edge to partition transfer map,<br/>signature bytes for selector branches and speculative guards"]
-    context["CfgGeneratorContext<br/>frozen lookup table every later stage reads: which partition owns a node,<br/>method names, segment variables, entries, successor edges"]
-    planBuilder["GenerationPlanBuilder<br/>segment fields, signature fields, override registrations,<br/>one MethodPlan per partition: block order, labels, node plans"]
-    classParts["CfgCSharpGenerator<br/>header, supplier, segment and signature fields, constructor"]
+1. `GeneratorAnalysis` names partitions and nodes and maps every edge to its partition transfer.
+2. `CfgGeneratorContext` freezes the lookup table every later stage reads: which partition owns a
+   node, method names, segment variables, entries, successor edges.
+3. `GenerationPlanBuilder` builds the plan: segment fields, signature fields, override
+   registrations, and one `MethodPlan` per partition (block order, labels, node plans).
+4. `IrMethodEmitter` lifts each method plan to the IR, runs the IR passes, lowers the blocks and
+   structures them into a method AST. The summary of every followed program target (calls, jumps,
+   `int`, `int` targets of installed handlers) is the least fixed point per strongly connected
+   component of the followed-target graph, computed callees first; an unknown target or an SCC
+   that does not converge within the round cap gets the conservative set and is reported in the
+   dump log. `ProgramAnalysis` then computes the program-wide analyses, and a second preparation
+   round re-prepares methods under the observed conventions until the consumed facts cover the
+   demand. Round-1 preparation, the re-preparation rounds and the two calling-convention fixed
+   points run in parallel with `GeneratorOptions.MaxDegreeOfParallelism` (internal, default the
+   processor count); merges in plan order, printing and branch-probe generation stay sequential
+   (probe numbering is part of the output). Components used during preparation are immutable after
+   construction or locked (`HardwareInterruptEffectBuilder`, the call-landing table of
+   `TransferEmitter`, `DumpProgressReporter`).
+5. The generator analyzes and prints each method, then the class parts: supplier, segment and
+   signature fields, constructor, globals classes, table indexers, and splits the methods into the
+   per-segment files.
 
-    subgraph methodEmitter["MethodEmitter: one AST per MethodPlan, then printed (signature, entry dispatch, labels, body)"]
-        lowerer["InstructionLowerer<br/>copies the instruction AST and replaces its control flow with code-generation nodes"]
-        faultWrapper["CpuFaultWrapper<br/>wraps a faulting instruction in a CpuFaultTryCatchNode"]
-        transfer["TransferEmitter<br/>lowers one CFG edge to goto / return / dispatcher / call helper nodes"]
-        statementPrinter["CSharpStatementPrinter<br/>prints the statements of the method AST"]
-        expressionPrinter["CSharpExpressionPrinter<br/>prints expressions: casts, precedence, constants"]
-        lowerer --> transfer
-        faultWrapper --> transfer
-        lowerer -- "method AST" --> statementPrinter
-        faultWrapper -- "method AST" --> statementPrinter
-        statementPrinter --> expressionPrinter
-    end
-
-    writer["CSharpSourceWriter<br/>indentation and brace management, line buffer"]
-    output["GeneratedCSharpProgram.SourceText<br/>one compilable override class"]
-
-    program --> analysis
-    analysis --> context
-    context --> planBuilder
-    planBuilder -- "fields and registrations" --> classParts
-    planBuilder -- "MethodPlan" --> methodEmitter
-    classParts --> writer
-    statementPrinter --> writer
-    writer --> output
-```
+The result is a `GeneratedCSharpProgram`: the files of one compilable override plus its manifest
+(`manifest.json` written next to the sources at every dump: per method its entries and typed
+parameters and outputs, the instruction address map, and the probe sites of a probes build).
 
 ## Key concepts
 
-### Partition = Method
+### Partition = method
 
-The CFG is split into partitions (groups of blocks that form a logical function). Each partition becomes one C# method. Transfers between partitions become `return OtherMethod(loadOffset);`.
+Each partition becomes one C# method. Transfers between partitions become
+`return OtherMethod(loadOffset);`. A single-entry partition prints `public virtual Action M()` and
+is referenced through `Entry(M)`, a delegate cache that gives every site the same delegate
+identity. Multi-entry partitions keep the `Action M(int loadOffset)` signature with an entry
+dispatch `switch`.
 
-### Plan then write
+### The IR
 
-The generator works in two phases:
-1. **Plan** - decide everything up front (method order, labels, entry dispatch, segment fields)
-2. **Write** - walk the plan and emit code mechanically, no re-analysis needed
+One method is lifted to one `IrMethod`: flat `IrBlock`s in layout order, each holding
+`IrStatement`s and ending in one `IrTerminator` (`IrJump`, `IrBranch`, `IrSwitch`, or an `IrExit`
+transfer out of the method). Explicit control flow of instruction ASTs becomes blocks and edges;
+everything else stays one helper node.
 
-The plan built by `GenerationPlanBuilder.Build` holds, per program: the segment fields, the override registrations and the signature fields (`SignatureFieldPlan`, one `private static readonly byte?[]` per instruction whose bytes are re-read at runtime). Per method (`MethodPlan`): a `PartitionBlockGraph` (`MethodPlan.BlockGraph`), a `DepthFirstOrdering<CfgBlock>` (`MethodPlan.BlockTraversal`), the block order, one `NodeEmissionPlan` per node (carrying `EmitsExternalEventCheck` and `EmitsExternalEventCheckAfter`), the label names and the local variable suffixes.
+Every statement and terminator stores one `IrEffects`: `Reads`, `MustWrite`, `MayWrite` over the
+register bytes, flags and direction flag, `TokenReads`/`TokenWrites` over the `Memory` and `Io`
+tokens, plus `MayFault` and `DeliversInterrupts`. The SSA, the liveness and every legality check
+read these fields; no pass keeps its own list of what an instruction may do.
 
-`MethodEmitter.Emit` then works over that plan like this:
-1. build the method AST without writing any text: the entry dispatch (`BuildEntryDispatch`) and one `InstructionBoundaryNode` per node (`BuildBoundary`), whose body is the event check, the speculative guard, the asm comment and the lowered instruction;
-2. collect the goto targets with `GotoTargetCollector`: every `GotoNode` target, and whether a `CyclicJumpNode` exists (in which case the `entrydispatcher:` label is written);
-3. insert a `LabelNode` only before the nodes that are goto targets;
-4. print the method with `CSharpStatementPrinter`.
+`IrSsa` is a sparse analysis-only side table of value versions with phis at the dominance
+frontiers. A pass edits statements through `IrEditor`, the one write path, which keeps the SSA
+records current or marks them stale. `SameVersions(reads, tokens, from, to)` is the one legality
+rule every pass shares: an expression may move or merge between two places when every value it
+reads, tokens included, has the same version at both.
 
-`MethodEmitter` throws `InvalidOperationException` when the method body can still complete normally (`CompletesNormallyVisitor`), because such a body would fall off its end.
+### Method AST and printing
 
-### Block layout
+The lowered blocks are structured into one AST per method: runtime nodes shared with the
+interpreter plus code-generation nodes (`InstructionBoundaryNode`, `GotoNode`, `SwitchNode`,
+`CpuFaultTryCatchNode`, `FailAsUntestedNode`, ...) visited through `ICodeGenerationAstVisitor<T>`.
+`CSharpStatementPrinter` and `CSharpExpressionPrinter` are the only producers of generated code
+text. Branches the structurizer cannot nest and irreducible regions stay `goto`.
 
-Blocks are emitted in reverse post-order of a depth-first traversal that starts at the primary entry block (`GenerationPlanBuilder.BuildMethodPlan`). Successors are visited non-fallthrough first, in descending address order, and the fallthrough successor last (`GenerationPlanBuilder.LayoutSuccessors`), so the fallthrough block is usually placed right after its predecessor and needs no `goto`. The primary entry is always the first emitted node, so a single-entry method needs no jump at its start.
+### Conventions, typed signatures and register locals
 
-### Method AST
+`IrCallingConventions` answers, per method entry, which machine values it reads (inputs), which a
+return may change (changes) and which of those its callers observe (outputs). It runs as one
+program-wide fixed point, twice: the code demand drives the `Inputs:`/`Outputs:`/`Changes:` doc
+comment and the typed signatures, the observed demand adds what the final machine state reads.
+A method whose signature is fully typed prints as `(outputs) = MethodName(parameters)` with the
+register operands becoming C# parameters and tuple elements.
 
-One method is one AST. Its leaves are the instruction ASTs: the same runtime nodes the interpreter and the JIT use (`BlockNode`, `IfElseNode`, `WhileNode`, registers, memory, ALU calls, ...). Everything that only generated code needs is a code-generation node in `CfgCodeGeneration/Ast/`, visited through `ICodeGenerationAstVisitor<T>`:
-
-| node | what it is |
-|---|---|
-| `InstructionBoundaryNode` | one CFG node: its event check, speculative guard, asm comment and lowered body; carries the local-variable suffix |
-| `GotoNode` / `LabelNode` | a same-method jump to a block entry, and its label; the label text is resolved when printing |
-| `EntryDispatcherLabelNode` / `CyclicJumpNode` | the `entrydispatcher:` label, and the cyclic cross-partition re-entry that jumps to it |
-| `SwitchNode` / `SwitchSection` / `BreakNode` | entry dispatch and near runtime dispatch; the printer never adds `break;`, `CodeGenerationAst.Section` does |
-| `ReturnNode` | `return` of an `Action`: `NearRet()`, `Hlt()`, `OtherMethod(0x0010)`, ... |
-| `CpuFaultTryCatchNode` / `CpuFaultHandler` | the `try/catch (CpuException)` of an instruction that faulted during discovery |
-| `FailAsUntestedNode` / `UntestedMessagePart` | a `throw FailAsUntested(...)`; the holes of the message are expression nodes |
-| `CheckExternalEventsNode`, `SpeculativeGuardNode`, `CommentNode`, `DivisionNode` | the helper calls and the comment of an instruction boundary, and the `Div16` / `IDiv16` tuple call |
-| `SegmentVariableNode`, `OffsetLiteralNode`, `InstructionPointerNode`, `LoadOffsetParameterNode`, `MethodGroupNode`, `SignatureFieldNode`, `ExplicitCastNode` | expression leaves: `cs1`, `0x0010`, `IP`, `loadOffset`, a method group or a `_ => M(0x0004)` lambda, a `Signature_...` field, a cast |
-
-Helper calls (`NearCall`, `InterruptCall`, `Callback`, `SelectorSignatureMatches`, ...) reuse the runtime `MethodCallNode` and `MethodCallValueNode`.
-
-Completion rules (`CompletesNormallyVisitor`): a sequence follows its last statement; an `if` completes when one of its arms does; a `while` always completes; a `switch` completes when a section ends with `break` or its default completes; `return`, `goto`, `throw`, `FailAsUntested`, the cyclic jump and `break` never complete.
-
-Rules for code that builds or walks the method AST:
-
-- Lowered code is an `IVisitableAstNode`; "nothing" is an empty `BlockNode`. Build sequences with `CodeGenerationAst.Sequence`, which flattens nested `BlockNode`s, and test emptiness with `CodeGenerationAst.IsEmpty`.
-- A lowered tree never contains runtime control-flow nodes (`JumpNearNode`, `CallNearNode`, `MoveIpNextNode`, ...). `CompletesNormallyVisitor` and `GotoTargetCollector` throw `InvalidOperationException` when they meet one.
-- Instruction ASTs are shared with the interpreter and the JIT. A rewrite builds new nodes and never changes an existing one; returning an unchanged expression node is allowed because the nodes are immutable.
-- A cast the generator adds is an `ExplicitCastNode`, which prints like `CSharpExpressionPrinter.Cast` and never folds constants. `TypeConversionNode` folds constants; it is only for conversions that come from the instruction AST.
-- A new code-generation node is added to `ICodeGenerationAstVisitor<T>`, so every visitor (`CSharpExpressionPrinter`, `CompletesNormallyVisitor`, `GotoTargetCollector`) must decide what to do with it. `CSharpStatementPrinter` is a type switch: a new statement node needs its own case there.
-- `CSharpStatementPrinter` and `CSharpExpressionPrinter` are the only producers of generated code text. No node holds generated code as a string; identifiers and comment text are not code.
+A register web whose SSA versions stay consistent across a region prints as a C# local
+(`word1 = ...; ... CX = word1;`) instead of the register property, with write-backs at the points
+the machine register must hold the value again. Values are named by the first rule that yields a
+name: a sink (a service argument, a typed callee parameter), a source (a named output, a frame
+slot), a role (`index`, `count`, `segment`, `result`), or the generic fallback (`word1`, `byte2`).
 
 ### Edge lowering
 
-Every jump/call/return in the original assembly becomes a "resolved CFG edge" - a source node, a target node, and metadata about what kind of transfer it is. The `TransferEmitter` turns each edge into the appropriate C# construct:
+Every jump, call and return in the original assembly becomes a resolved CFG edge that
+`TransferEmitter` turns into C#: fallthrough, `goto` of a same-method block, `return` of another
+method, a near or far `NearCall`/`FarCall` with its observed continuation, an `InterruptCall` of a
+program handler, or `return NearRet();` of a return.
 
-| Edge kind | Generated C# |
-|-----------|-------------|
-| Same method, next node | *(nothing - fallthrough)* |
-| Same method, other node | `goto L_0009;` |
-| Cross-partition | `return OtherMethod(0x0000);` |
-| Cyclic cross-partition flow | `if (JumpDispatcher.Jump(unknown_F000_0025_F0025, 0x0000)) { loadOffset = JumpDispatcher.NextEntryAddress; goto entrydispatcher; }` then `return JumpDispatcher.RequiredJumpAsmReturn;` |
-| Near/far call | `NearCall(cs1, 0x00CC, unknown_F000_0200_F0200);` / `FarCall(cs1, 0x000D, cs2, unknown_F100_0000_F1000);` plus the observed post-call continuation |
-| Return | `return NearRet();` when the `ret` has no operand, `return NearRet(0x000A);` when it has one, `return FarRet();` for `retf` |
+## Passes
 
-### External event checks
+In pipeline order; the SSA is built once before the first group and rebuilt once after
+`IrBranchSimplification`:
 
-`CheckExternalEvents(cs, ip)` tells the emulator to deliver pending interrupts and advance emulated time. It is emitted in exactly three places:
+| pass | what it does |
+|---|---|
+| `IrPlainTemporaryPropagation` | inlines a temporary into its same-block, same-instruction readers and drops unread declarations |
+| `IrInstructionIdioms` | prints `xchg` as a tuple swap, `mul`/`imul` as one multiplication call, composes byte-half pairs and XOR swaps |
+| `IrFlagPropagation` | prints a conditional jump as the relation of the ALU setter that defines its flags |
+| `IrEntryDirectionSteps` | folds the direction-flag selects into `SI += n` / `DI -= n` where every path into a partition entry agrees on the direction |
+| `IrConstants` | sparse conditional constant propagation over the general registers; substitutes the known constants and removes dead declarations |
+| `IrInterruptServiceCalls` | prints an `int` site bound to a declared service implementation as one typed `ServiceCall` |
+| `IrBranchSimplification` | folds boolean identities and constant conditions, removes unreachable blocks |
+| `IrIfConversion` | folds a one-instruction branch with pure single-value arms into `x = c ? a : b` |
+| `IrJumpThreading` | folds empty jump blocks into their predecessors' edges |
+| `IrRepCompareLowering` | compares the operands of a `rep cmps`/`scas` directly when the flags are unused |
+| `IrAluLowering` | expands an ALU call into plain operators, keeping the flag writes still needed |
+| `IrDeadFlagWrites` | removes a `clc`/`stc`/`cmc`/`sahf` whose flag version is dead |
+| `IrStoreForwarding` | replaces a memory read by the value of an earlier covering store the alias analysis proves equal |
+| `IrOverwrittenStores` | removes a store a later store covers before anything can observe it |
+| `IrDeadRegisterWrites` | removes a register write whose defined versions are all dead |
+| `IrExpressionPropagation` | merges a single-use assignment into its reader, bounded in size and chain length |
+| `IrConstantFolder` | folds constant chains and algebra on the expressions merging creates |
+| `IrJoinedMemory` | joins adjacent byte or word memory accesses into one wider access |
+| `IrDeviceOperations` | prints a constant-port sequence matching a device protocol as one call on the device |
+| `IrDoublePrecision` | joins a register pair's 32/64-bit operation sequence into one wide declaration and two half writes |
+| `IrWideComparisons` | packs the tests of a 32-bit comparison spread over several jumps into one wide comparison |
+| `IrSpeculativeGuardMerge` | merges the speculative guards of a straight-line run into one guard when nothing in between can write the code bytes |
 
-1. at the entry of every method entry block; for an entry that sits in the middle of a block, inside its `switch (loadOffset)` case, before the `goto` (`MethodEmitter.BuildEntryDispatch` / `MethodEmitter.EntryEventCheck`);
-2. at the entry of every block that is the target of a retreating edge of the layout traversal (loop heads), so every repeating path passes a check;
-3. after the body of an instruction that may enable interrupts (`sti`, `popf`, `popfd`), detected on the instruction AST by `InterruptEnableDetectorVisitor` (`sahf` does not count), unless its fallthrough block already checks at its entry.
+## Generation policy and options
 
-The two flags that decide this are precomputed per node in `GenerationPlanBuilder.BuildMethodPlan` as `NodeEmissionPlan.EmitsExternalEventCheck` and `NodeEmissionPlan.EmitsExternalEventCheckAfter`. Straight-line code that has none of these three points gets no check, on purpose: emulated time only matters in loops.
+`GenerationPolicy` is the immutable set of named relaxations the whole run shares; the default is
+strict mode with no relaxations. Each relaxation is one command-line option:
 
-### Helpers used by generated code
+- `AssumeUnknownMemoryIsRam` (`UnknownMemoryIsRam`): memory the analysis cannot
+  classify is treated as ordinary RAM.
+- `AssumeAccessesStayInSegment` (`AccessesStayInSegment`): an indexed access whose
+  offset range is unproved is treated as staying inside its segment.
+- `AssumeAbandonedStackSlotsUnobserved` (`AbandonedStackSlotsUnobserved`): the bytes
+  of a proved private typed stack argument are not observed after the call returns, so the site
+  reserves stack space without writing them.
+- `AssumeSavedSlotsWrittenOnlyByPops` (`SavedSlotsWrittenOnlyByPops`): a slot
+  written only by a register's save push survives call boundaries, so the restoring pop proves the
+  pushed bytes.
 
-The generated class derives from `CSharpOverrideHelper`, which provides:
+An assumption fills missing knowledge and never overrides a contrary fact: a constant offset or a
+proved range is a fact and never relaxed. The supplier file's header prints the run's relaxations
+as `// Relaxations: none` or the enabled names.
 
-- `DispatchCpuFault(cpuException, cs, ip, [new CpuFaultTarget(...)])` in the `catch` of a faulting instruction;
-- `Div8` / `Div16` / `Div32` / `IDiv8` / `IDiv16` / `IDiv32`, each returning `(Quotient, Remainder)`, for example `(AX, DX) = Div16(divisor: CX, dividend: ...);`;
-- `In8` / `In16` / `In32` and `Out8` / `Out16` / `Out32` for port I/O;
-- `SelectorSignatureMatches` and `VerifySpeculativeEntryOrFail`, which read the `Signature_...` fields;
-- `FailAsUntested`, which throws on a path discovery never observed;
-- `CheckExternalEvents`, the delivery point described above.
+### ASM fidelity level
 
-### Naming
+The policy also carries an `AsmFidelity` level. `Optimized`, the default, applies every rewrite the
+policy proves. `Exact` (the `AsmExact` option) prints code whose machine state equals the ASM state
+after every instruction: each instruction prints from its own lift. The policy predicates say which
+stages run:
 
-Labels are `L_<offset>` (for example `L_0003`), unique per method; the node id is appended only when two nodes of the method share an offset (self-modifying code). Temps use the instruction offset as suffix, per method, with the same collision rule (for example `popDestinationCheck_0073`). Signature fields are `private static readonly byte?[] Signature_<offset>_<mnemonic>` (for example `Signature_0019_jne`), one per instruction, same collision rule. The mnemonic comes from `InstructionMnemonic`, and the collision rule itself is `DisambiguatedNames.Build`, called from `GenerationPlanBuilder` for labels and local suffixes and from `GeneratorAnalysis` for signature fields. Every `FailAsUntestedNode` comes from `UntestedMessages`, one method per kind: `Jump`, `ConditionalFallthrough`, `FallthroughAfter`, `IndirectWithoutTargets`, `NearTarget`, `FarTarget`, `CodeVariant`, `CallbackTarget`, `ReturnFromCall`, `EntryOffset`.
+| Predicate | Off under `Exact` |
+|---|---|
+| `CombinesInstructions` | the IR passes after SSA build 1, the speculative guard merge included (unreachable blocks are removed before SSA build 1 instead), stack runs, frame slots, direction-step folding, proved segment values in global names, proved index ranges in table names |
+| `UsesConventions` | the second preparation round, typed signatures, stack arguments |
+| `RemovesSavePairs` | push / pop save pair removal |
+| `PromotesRegisterLocals` | register locals |
 
-### Untested paths
+Under `Exact`, no pass runs on SSA build 1, so each speculative instruction keeps its own guard, and
+an indexed access prints as a memory access through its segment register and index register.
 
-If an edge was never traversed during discovery, the generated code throws `FailAsUntested(...)` at that point. This makes it safe to run the generated code: it either does exactly what was observed, or fails loudly on an unobserved path.
+Machine state here means the general and segment registers, the flags and memory. IP is not kept
+per instruction at any level, and the cycle count advances once per event check, so a device
+status that depends on emulated time can read differently from the interpreter. `AsmExact` turns
+device operations off; the option parser refuses it together with `DeviceOperations` or
+`AssumeAbandonedStackSlotsUnobserved`, since both skip writes the ASM does. The supplier header adds
+`. Fidelity: Exact` to the relaxations line.
 
-### CPU fault handling
+`GeneratorOptions` carries the other switches. `PrintAsmComments` keeps the `// SSSS:OOOO asm`
+comment of every instruction (off by default; the manifest's address map keeps the navigation).
+The command line selects these through one option, `--GeneratedCode <LIST>`: a comma list of
+`+name` / `-name` entries (no sign enables) applied left to right. The names are AsmComments,
+AsmExact, InstructionProbes (each instruction calls `InstructionStart(cs, ip)` before it runs, which
+reports the address to `Machine.InstructionProbeObserver`), BranchProbes,
+ServiceCallNotifications, DeviceOperations, the four relaxations above and the
+`CheckBuild` preset, which enables the service-call notifications and the branch probes and splits
+device operations back into single port accesses, so a check build can be compared access-by-access
+with the emulated original; a later entry may override part of the preset.
 
-Instructions that triggered a hardware exception (e.g. divide by zero) during discovery get wrapped in `try/catch(CpuException)`. The `catch` calls `DispatchCpuFault(cpuException, cs, ip, [new CpuFaultTarget(...)])`, which reads the live IVT, matches the handler, performs the fault entry sequence (push flags, push return address, clear interrupts, set CS/IP) and invokes the handler partition.
+## How to add a pass
 
-### Self-modifying code
+An IR pass reads the `IrMethod`, edits through `IrEditor` and declares whether it needs the SSA
+current. The pipeline rebuilds the SSA when an edit marked it stale and, in verify mode, compares
+the maintained SSA with a fresh build after every pass. A pass that moves or merges an expression
+proves `SameVersions` on the values it reads. New legality conditions go into the pass's own XML
+doc: the condition and what goes wrong without it.
 
-Instructions at the same address with different bytes (self-modifying code) are handled through selector nodes. The generated code checks which byte signature currently matches memory and branches to the corresponding variant.
+## How the generated code is tested
+
+- **Oracles**: every catalogue scenario is an ASM program with an oracle derived from its source
+  (result bytes or a test port). The interpreted run must match it.
+- **Interpreted-vs-generated differential**: the generated program is compiled and run against the
+  same oracle, and its final machine state is compared with the interpreted run's. A difference in
+  a byte either run could have written fails the gate.
+- **AsmExact per-instruction check**: with `SPICE86_ASM_EXACT=1`, each `AsmScenarioTest.CatalogueCase` also
+  generates the program its discovery recorded at the `Exact` level with instruction probes. The
+  `asm-exact.yml` workflow runs it on pull requests that touch the generator, the CPU or the
+  fixtures, and on every push to master. The interpreted run records the registers and flags
+  before every printed instruction, and the net memory writes since the previous one: the last
+  byte written at each address, seen through an internal write breakpoint on the memory indexers.
+  The generated run records its writes the same way and compares registers, flags and net writes
+  at every probe, so equal net writes at every probe mean equal memory before every instruction. A
+  failure lists the differing addresses with both values. Writes that skip the breakpoint (a device
+  writing RAM directly) are left to the final-state comparison. Both stop comparing at their first hardware interrupt, which
+  generated code takes at an event check. The generated run must compare every instruction the
+  interpreted run recorded unless both took an interrupt; a failure message then says how far the
+  comparison got (`compared N of M`). An execution that compared no instruction fails, unless its
+  scenario is marked with `WithNoGuestInstructions` (a batch script of shell built-ins), and a
+  marked one must compare none while the interpreted run recorded none.
+  The final-state gate at this level also compares the final registers and flags (not IP) and
+  fails on any site that skips stack writes. Cases under `AbandonedStackSlotsUnobserved` are
+  skipped, and timing-dependent executions and three cases that read a time-dependent device status
+  are not held to the per-instruction comparison. `PerInstructionComparisonTest` runs the same check on default output: a
+  fixture without rewrites passes, and each rewrite family fails at the first instruction it
+  changes.
+- **Check lines**: scenarios carry `Contains`/`DoesNotContain` assertions on the program-only
+  generated text, each proved to fail when the feature line is wrong.
+- **Readability bounds**: per-scenario bounds on generated-code metrics (statement counts, goto
+  counts, expression sizes) live in `Resources/GeneratedCodeReadability/bounds.tsv`, one row per
+  scenario key and part. A missing minimum means 0, a missing optional maximum means no bound, and a
+  regression past a present bound fails. The bounds tighten only through the deliberate writer pass
+  described in AGENTS.md.
+- `doc/codegenIdioms.md` is rendered by a test from the idiom fixtures; the committed document must
+  match the rendering.
+
+## Untested paths
+
+If an edge was never traversed during discovery, the generated code throws `FailAsUntested(...)` at
+that point: generated code either does exactly what was observed or fails loudly. A conditional arm
+without a CFG edge fails as untested, and a `VerifySpeculativeEntryOrFail` guard re-reads the bytes
+of each speculative instruction before it runs (merged into `VerifySpeculativeRunOrFail` for a
+straight-line run). A far call dispatches on the observed target pairs in an `if`/`else if` chain
+whose final `else` fails as untested.
+
+## CPU fault handling
+
+Instructions that faulted during discovery are wrapped in `try/catch (CpuException)`. The `catch`
+calls `DispatchCpuFault` with the observed handler arms and resume targets; the helper performs the
+fault entry sequence, invokes the handler partition, and the resumed address is checked against the
+observed list — a handler returning anywhere else fails as untested. When the observed handlers and
+resume targets all resolve to partition entries, the faulting statement reads only their entry
+inputs plus the frame registers instead of every value, so dead writes on the fault path can still
+be removed.
+
+## Self-modifying code
+
+Instructions at the same address with different bytes are handled through selector nodes: the
+generated code checks which byte signature currently matches memory and branches to the
+corresponding variant. The speculative guards of a run detect modification of the speculated bytes;
+where the run merge cannot prove a mid-run write disjoint from the code bytes, the per-instruction
+guard stays.
 
 ## Reusable analyses
 
-Use these before writing a new traversal, graph or naming helper:
+Before writing a new traversal, graph or naming helper, check the shared ones: `BlockGraph<TBlock>`,
+`DominatorTreeBuilder`, `NaturalLoopForest<T>`, `ForwardDataflowSolver`/`BackwardDataflowSolver`
+under `ControlFlowGraph/Analysis/`, `DepthFirstOrdering<T>` under `Graph/`, and `CodeGenerationAst`,
+`CompletesNormallyVisitor`, `GotoTargetCollector` under `CfgCodeGeneration/Ast/`.
 
-| type | location | what it gives |
-|---|---|---|
-| `PartitionBlockGraph` | `ControlFlowGraph/Analysis/` | blocks, entries, successors, predecessors and fallthrough successor of one partition |
-| `DepthFirstOrdering<T>` and `GraphEdge<T>` | `Graph/` | post-order, reverse post-order and retreating edges for any successor function |
-| `CodeGenerationAst`, `CompletesNormallyVisitor`, `GotoTargetCollector` | `CfgCodeGeneration/Ast/` | statement sequences and switch sections, completion analysis and goto targets of a lowered tree |
-| `InterruptEnableDetectorVisitor` / `StatementPredicateVisitor` | `CPU/CfgCpu/Ast/Visitor/` | boolean predicates over an instruction AST, searching statement containers recursively |
-| `DisambiguatedNames` and `InstructionMnemonic` | `CfgCodeGeneration/Naming/` | collision-free names from a base name plus a suffix; an instruction mnemonic as an identifier token |
-
-The dependency rule is `CfgCodeGeneration -> ControlFlowGraph.Analysis -> Graph`, never the other way: nothing under `Graph` or `ControlFlowGraph.Analysis` may reference `MethodPlan`, `NodeEmissionPlan` or anything else under `CfgCodeGeneration`.
-
-## File layout
-
-```
-CfgCodeGeneration/
-|-- CfgCSharpDumper.cs              writes the generated override file to the recording directory
-|-- CfgCSharpGenerator.cs           top-level orchestrator: analyze -> plan -> build method ASTs -> print
-|-- CfgGeneratorContext.cs          frozen lookup table shared by every stage
-|-- CpuFaultWrapper.cs              wraps a faulting instruction in a CpuFaultTryCatchNode
-|-- CSharpExpressionPrinter.cs      prints expression nodes as C# fragments: casts, precedence, constants
-|-- CSharpSourceWriter.cs           indentation, braces and line buffer
-|-- CSharpStatementPrinter.cs       prints a method AST as C# statements
-|-- DivisionPattern.cs              recognizes the DIV/IDIV statement pattern and carries its operands
-|-- GeneratedProjectScaffolder.cs   csproj + Program.cs scaffold for a runnable project
-|-- GenerationPlanBuilder.cs        builds the plan (fields, registrations, per-method plans)
-|-- GeneratorAnalysis.cs            first pass: names, transfers, signature bytes
-|-- InstructionLowerer.cs           lowers an instruction AST; control flow becomes code-generation nodes
-|-- MethodEmitter.cs                builds one AST per method, then prints it
-|-- TransferEmitter.cs              lowers one CFG edge to goto / return / dispatcher / call nodes
-|-- UntestedMessages.cs             the FailAsUntested nodes, one per untested situation
-|-- Ast/
-|   |-- ICodeGenerationAstVisitor.cs    visitor over runtime and code-generation nodes
-|   |-- CodeGenerationNode.cs           the Accept rule shared by the code-generation nodes
-|   |-- CodeGenerationAst.cs            Sequence / Empty / IsEmpty / Section helpers
-|   |-- CompletesNormallyVisitor.cs     completion analysis of a lowered tree
-|   |-- GotoTargetCollector.cs          goto targets of a lowered tree
-|   |-- GotoTargets.cs                  target labels + entry dispatcher flag
-|   `-- *Node.cs, SwitchSection.cs, CpuFaultHandler.cs, UntestedMessagePart.cs
-|                                       the code-generation nodes (see "Method AST")
-|-- Model/
-|   |-- CallContinuation.cs         expected return address + observed post-call edge
-|   |-- CSharpFragment.cs           a printed expression with its type and precedence
-|   |-- GeneratedCSharpProgram.cs   the produced source text
-|   |-- GeneratedOverrideNames.cs   namespace, class and file names baked into the output
-|   |-- ResolvedCfgEdge.cs          a source/target edge with its successor kind
-|   `-- Plan/
-|       |-- GenerationPlan.cs       segment fields, signature fields, registrations, methods
-|       |-- MethodPlan.cs           one method: blocks, nodes, labels, traversal, entry dispatch
-|       |-- NodeEmissionPlan.cs     per-node emission decisions
-|       |-- OverrideRegistration.cs one DefineFunctionWithoutInterpreterFallback registration
-|       |-- SegmentFieldPlan.cs     one segment field declaration
-|       `-- SignatureFieldPlan.cs   one byte?[] signature field
-`-- Naming/
-    |-- DisambiguatedNames.cs       base name + suffix disambiguation
-    `-- InstructionMnemonic.cs      instruction mnemonic as an identifier token
-```
+The dependency rule is `CfgCodeGeneration -> ControlFlowGraph.Analysis -> Graph`, never the other
+way.

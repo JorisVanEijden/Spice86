@@ -129,18 +129,10 @@ public sealed class Mscdex {
     /// </summary>
     /// <param name="drive">The drive entry to register.</param>
     public void AddDrive(MscdexDriveEntry drive) {
-        int existingIndex = -1;
-        for (int i = 0; i < _drives.Count; i++) {
-            if (_drives[i].DriveLetter == drive.DriveLetter) {
-                existingIndex = i;
-                break;
-            }
-        }
-        if (existingIndex >= 0) {
-            _drives[existingIndex] = drive;
-        } else {
-            _drives.Add(drive);
-        }
+        // A drive replacing one with the same letter must stop and dispose the evicted
+        // drive's image first, so the mixer callback can no longer read it.
+        RemoveDrive(drive.DriveLetter);
+        _drives.Add(drive);
         _audioStates[drive.DriveLetter] = new MscdexAudioState();
         if (_loggerService.IsEnabled(LogLevel.Information)) {
             _loggerService.LogInformation("MSCDEX: Registered drive {Drive}: (index {Index})", drive.DriveLetter, drive.DriveIndex);
@@ -162,6 +154,9 @@ public sealed class Mscdex {
             MscdexDriveEntry drive = _drives[i];
             _drives.RemoveAt(i);
             _audioStates.Remove(upper);
+            // Stop audio before disposing the image so the mixer callback
+            // can no longer call Read on a disposed image.
+            drive.Drive.StopAudio();
             drive.Drive.Image.Dispose();
             if (_loggerService.IsEnabled(LogLevel.Information)) {
                 _loggerService.LogInformation("MSCDEX: Removed drive {Drive}:", upper);

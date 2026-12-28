@@ -25,7 +25,8 @@ using System.Runtime.InteropServices;
 /// <remarks>
 /// 2022-2025 The DOSBox Staging Team
 /// </remarks>
-public partial class SoundBlaster : DefaultIOPortHandler, IRequestInterrupt, IBlasterEnvVarProvider, IAudioQueueDevice<AudioFrame>, IMixerQueueNotifier {
+public partial class SoundBlaster : DefaultIOPortHandler, IRequestInterrupt, IBlasterEnvVarProvider, IAudioQueueDevice<AudioFrame>, IMixerQueueNotifier,
+    IStatefulDevice<SoundBlasterState> {
     /// <summary>
     /// Initializes a new instance of the Sound Blaster device.
     /// </summary>
@@ -1167,7 +1168,11 @@ public partial class SoundBlaster : DefaultIOPortHandler, IRequestInterrupt, IBl
 
             case (byte)DspCommand.DirectDac:
                 DspChangeMode(DspMode.Dac);
-                if (MaybeWakeUp()) {
+                bool wokeUp = MaybeWakeUp();
+                // On a clock that does not follow host time, the idle time is emulated, not the
+                // mixer's sleep, so host timing cannot change the measured rate.
+                bool resetDac = _clock.FollowsHostTime ? wokeUp : _sb.Dac.IsIdle(_clock.ElapsedTimeMs);
+                if (resetDac) {
                     // If we're waking up, then the DAC hasn't been running
                     // (or maybe wasn't running at all), so start with a
                     // fresh DAC state.
@@ -1440,6 +1445,7 @@ public partial class SoundBlaster : DefaultIOPortHandler, IRequestInterrupt, IBl
                     foreach (char c in copyright) {
                         DspAddData((byte)c);
                     }
+                    DspAddData(0);
                 }
                 break;
 
@@ -1708,11 +1714,11 @@ public partial class SoundBlaster : DefaultIOPortHandler, IRequestInterrupt, IBl
     }
 
     private void PerTickCallback() {
-        if (!_dacChannel.IsEnabled) {
+        if (_clock.FollowsHostTime && !_dacChannel.IsEnabled) {
             SetCallbackNone();
             return;
         }
-        int frames_needed_val = System.Threading.Interlocked.Exchange(ref _framesNeeded, 0);
+        int frames_needed_val = TakeFramesNeeded();
         float frames_per_tick = _dacChannel.FramesPerTick;
         _frameCounter += Math.Max(frames_needed_val, frames_per_tick);
 
@@ -1730,11 +1736,11 @@ public partial class SoundBlaster : DefaultIOPortHandler, IRequestInterrupt, IBl
     }
 
     private void PerFrameCallback() {
-        if (!_dacChannel.IsEnabled) {
+        if (_clock.FollowsHostTime && !_dacChannel.IsEnabled) {
             SetCallbackNone();
             return;
         }
-        int mixer_needs = Math.Max(System.Threading.Interlocked.Exchange(ref _framesNeeded, 0), 1);
+        int mixer_needs = Math.Max(TakeFramesNeeded(), 1);
 
         // Frames added this tick is only useful when we're in an underflow
         // situation with the mixer. GenerateFrames() may not give us
@@ -1784,7 +1790,8 @@ public partial class SoundBlaster : DefaultIOPortHandler, IRequestInterrupt, IBl
     }
 
     private void GenerateFrames(int frames_requested) {
-        if (!OutputQueue.IsRunning) {
+        // On a clock that does not follow host time, a stopped queue must not stop DMA: the frames are dropped.
+        if (_clock.FollowsHostTime && !OutputQueue.IsRunning) {
             return;
         }
         switch (_sb.Mode) {
@@ -1826,7 +1833,13 @@ public partial class SoundBlaster : DefaultIOPortHandler, IRequestInterrupt, IBl
                     if (len > _sb.Dma.Left) {
                         len = _sb.Dma.Left;
                     }
+                    int framesAddedBeforeTransfer = _framesAddedThisTick;
                     PlayDmaTransfer(len);
+                    if (!_clock.FollowsHostTime && _framesAddedThisTick == framesAddedBeforeTransfer) {
+                        // The transfer read nothing (for example no DMA channel is attached).
+                        // Fill the request with silence so the loop in the callbacks always terminates.
+                        EnqueueSilence(frames_requested);
+                    }
                     break;
                 }
         }

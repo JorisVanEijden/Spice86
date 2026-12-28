@@ -5,13 +5,10 @@ using FluentAssertions;
 
 using Spice86.Core.CLI;
 using Spice86.Core.Emulator.Function;
-using Spice86.Core.Emulator.Memory;
 using Spice86.Core.Emulator.VM;
 using Spice86.Core.Emulator.VM.Breakpoint;
 using Spice86.Shared.Emulator.VM.Breakpoint;
 using Spice86.ViewModels.Services;
-
-using System.Text;
 
 /// <summary>Runs ASM fixtures in emulated mode and checks their oracle.</summary>
 internal static class AsmFixtureRunner {
@@ -60,20 +57,22 @@ internal static class AsmFixtureRunner {
         return RunSettingsWithOverride(scope, overrideSupplier, scope.Fixture.Settings);
     }
 
-    /// <summary>Runs the fixture's program and checks its oracle. The run is disposed if anything throws.</summary>
+    /// <summary>Runs the fixture's program and checks its oracle and engine assertions. The run is
+    /// disposed if anything throws.</summary>
     /// <param name="fixture">Fixture to run.</param>
     /// <param name="jitMode">JIT mode to run in.</param>
     /// <returns>The finished run, owned by the caller.</returns>
     public static AsmFixtureRun RunEmulated(AsmFixture fixture, JitMode jitMode) {
-        return AssertOracleAndReturn(RunSettings(new AsmRunScope(fixture), jitMode), fixture);
+        return RunEmulated(new AsmRunScope(fixture), jitMode);
     }
 
-    /// <summary>Runs the scope's fixture and checks its oracle. The run is disposed if anything throws.</summary>
+    /// <summary>Runs the scope's fixture and checks its oracle and engine assertions. The run is
+    /// disposed if anything throws.</summary>
     /// <param name="scope">Prepared run scope carrying the fixture and its observations.</param>
     /// <param name="jitMode">JIT mode to run in.</param>
     /// <returns>The finished run, owned by the caller.</returns>
     public static AsmFixtureRun RunEmulated(AsmRunScope scope, JitMode jitMode) {
-        return AssertOracleAndReturn(RunSettings(scope, jitMode), scope.Fixture);
+        return AssertEngineAndReturn(AssertOracleAndReturn(RunSettings(scope, jitMode), scope.Fixture), scope);
     }
 
     /// <summary>Prepares a fresh run of the scenario, runs it and checks its oracle, so a caller only names
@@ -107,28 +106,31 @@ internal static class AsmFixtureRunner {
         AsmFixtureRun run = new(settings.CreateOverrideCreator(tracking), scope);
         ApplicationExecutionObserver observer = new();
         scope.Register(AsmRunScope.InterpreterExecutionObservation, observer);
-        bool transferredToCaller = false;
-        try {
-            RunProgram(run, settings, scope, fixtureRun => {
-                observer.Install(fixtureRun.Machine);
-                fixtureRun.DependencyInjection.FunctionCatalogue.FunctionInformations.Values
-                    .Should().Contain(functionInformation => functionInformation.HasOverride);
-            });
-            AssertGeneratedExecution(tracking, observer, scope, settings.ScenarioIdentity);
-            transferredToCaller = true;
-            return run;
-        } finally {
-            observer.Uninstall();
-            if (!transferredToCaller) {
-                run.Dispose();
+        return Ownership.DisposeOnFailure(run, () => {
+            try {
+                RunProgram(run, settings, scope, fixtureRun => {
+                    observer.Install(fixtureRun.Machine);
+                    fixtureRun.DependencyInjection.FunctionCatalogue.FunctionInformations.Values
+                        .Should().Contain(functionInformation => functionInformation.HasOverride);
+                });
+                AssertGeneratedExecution(tracking, observer, scope, settings.ScenarioIdentity, run.Machine.CpuState.Cycles);
+            } finally {
+                observer.Uninstall();
             }
-        }
+        });
     }
 
+    /// <summary>
+    /// Checks that the program ran as generated code: when the machine executed anything, a generated override was entered
+    /// and the interpreter ran no application code. A run that executes nothing (a batch file whose internal commands the
+    /// DOS batch engine finished while loading) enters no override, and that is correct.
+    /// </summary>
     private static void AssertGeneratedExecution(InvocationTrackingOverrideSupplier tracking,
-        ApplicationExecutionObserver observer, AsmRunScope scope, string scenarioIdentity) {
-        tracking.InvokedAddresses.Should().NotBeEmpty(
-            "the override supplier is installed but no generated override was entered, so the program would have run in the interpreter");
+        ApplicationExecutionObserver observer, AsmRunScope scope, string scenarioIdentity, long executedCycles) {
+        if (executedCycles > 0) {
+            tracking.InvokedAddresses.Should().NotBeEmpty(
+                "the override supplier is installed and the machine executed instructions, but no generated override was entered, so the program ran in the interpreter");
+        }
         EmulatorCodeInventory inventory =
             scope.Observations.Get<EmulatorCodeInventory>(AsmRunScope.EmulatorCodeInventoryObservation);
         ApplicationFallbackGuard.AssertNoInterpreterExecutedApplicationCode(
@@ -136,18 +138,8 @@ internal static class AsmFixtureRunner {
     }
 
     private static AsmFixtureRun Execute(AsmFixtureRun run, AsmRunSettings settings, AsmRunScope scope,
-        Action<AsmFixtureRun> beforeProgram) {
-        bool succeeded = false;
-        try {
-            RunProgram(run, settings, scope, beforeProgram);
-            succeeded = true;
-            return run;
-        } finally {
-            if (!succeeded) {
-                run.Dispose();
-            }
-        }
-    }
+        Action<AsmFixtureRun> beforeProgram) =>
+        Ownership.DisposeOnFailure(run, () => RunProgram(run, settings, scope, beforeProgram));
 
     private static void RunProgram(AsmFixtureRun run, AsmRunSettings settings, AsmRunScope scope,
         Action<AsmFixtureRun> beforeProgram) {
@@ -158,11 +150,27 @@ internal static class AsmFixtureRunner {
             MountConfiguredImages(settings, run.Machine);
             PreloadKeys(settings, run.Machine);
             RegisterKeyInjections(settings, run);
+            bool emulationSlept = false;
+            if (settings.EmulationSleepCycle is { } sleepCycle) {
+                RegisterEmulationSleep(run, sleepCycle, () => emulationSlept = true);
+            }
             // Captured here, after the machine is fully built and its program is loaded but before the
             // program executes anything, so the emulator code it records cannot be the program's own.
             scope.Register(AsmRunScope.EmulatorCodeInventoryObservation, EmulatorCodeInventory.Capture(run.Machine));
+            using SoftwareInterruptRecorder softwareInterrupts = new(run.Machine);
+            scope.Register(AsmRunScope.SoftwareInterruptsObservation, softwareInterrupts);
+            using StackCallRecorder stackCalls = new(run.Machine);
+            scope.Register(AsmRunScope.StackCallsObservation, stackCalls);
+            using ConsoleOutputRecorder consoleOutput = new(run.Machine);
+            scope.Register(AsmRunScope.ConsoleOutputObservation, consoleOutput);
+            DriveFileRecorder driveFiles = new(settings.CDrive);
+            scope.Register(AsmRunScope.DriveFilesObservation, driveFiles);
             beforeProgram(run);
             run.DependencyInjection.ProgramExecutor.Run();
+            if (settings.EmulationSleepCycle is { } cycle && !emulationSlept) {
+                throw new Xunit.Sdk.XunitException(
+                    $"emulation sleep at cycle {cycle} never ran; lower the sleep cycle");
+            }
             scope.CollectObservations(run.Machine);
         } finally {
             UnmountConfiguredImages(settings, run.Machine);
@@ -198,8 +206,17 @@ internal static class AsmFixtureRunner {
                     "HeadlessGui is not available - key injection requires HeadlessType.Minimal");
             run.Machine.EmulatorBreakpointsManager.ToggleBreakPoint(
                 new AddressBreakPoint(BreakPointType.CPU_CYCLES, injection.CycleCount,
-                    _ => injection.InjectKeys(headlessGui), isRemovedOnTrigger: true), true);
+                    (_, _) => injection.InjectKeys(headlessGui), isRemovedOnTrigger: true), true);
         }
+    }
+
+    private static void RegisterEmulationSleep(AsmFixtureRun run, long cycle, Action onSleep) {
+        run.Machine.EmulatorBreakpointsManager.ToggleBreakPoint(
+            new AddressBreakPoint(BreakPointType.CPU_CYCLES, cycle,
+                (_, _) => {
+                    onSleep();
+                    Thread.Sleep(150);
+                }, isRemovedOnTrigger: true), true);
     }
 
     private static void PreloadKeys(AsmRunSettings settings, Machine machine) {
@@ -208,37 +225,18 @@ internal static class AsmFixtureRunner {
         }
     }
 
-    private static AsmFixtureRun AssertOracleAndReturn(AsmFixtureRun run, AsmFixture fixture) {
-        bool succeeded = false;
-        try {
-            AssertOracle(fixture, run.Result);
-            succeeded = true;
-            return run;
-        } finally {
-            if (!succeeded) {
-                run.Dispose();
-            }
-        }
-    }
+    private static AsmFixtureRun AssertEngineAndReturn(AsmFixtureRun run, AsmRunScope scope) =>
+        Ownership.DisposeOnFailure(run, () => scope.Fixture.AssertEngine(scope, run.Machine));
+
+    private static AsmFixtureRun AssertOracleAndReturn(AsmFixtureRun run, AsmFixture fixture) =>
+        Ownership.DisposeOnFailure(run, () => AssertOracle(fixture, run.Result));
 
     private static void AssertOracle(AsmFixture fixture, AsmFixtureResult result) {
-        CompareMemoryWithExpected(fixture.Settings.ScenarioIdentity, result.Memory, fixture.ExpectedMemory);
+        byte[] expected = fixture.ExpectedMemory;
+        if (expected.Length > 0) {
+            MemoryExpectations.AssertBytes(fixture.Settings.ScenarioIdentity, 0, expected,
+                result.Memory.ReadRam((uint)expected.Length), "low memory");
+        }
         fixture.AssertResult(result);
-    }
-
-    private static void CompareMemoryWithExpected(string scenarioIdentity, IMemory memory, byte[] expected) {
-        if (expected.Length == 0) {
-            return;
-        }
-        byte[] actual = memory.ReadRam((uint)expected.Length);
-        if (!actual.SequenceEqual(expected)) {
-            StringBuilder sb = new();
-            for (int i = 0; i < expected.Length; i++) {
-                if (actual[i] != expected[i]) {
-                    sb.AppendLine($"  [{i:X2}] expected=0x{expected[i]:X2} actual=0x{actual[i]:X2}");
-                }
-            }
-            throw new Xunit.Sdk.XunitException($"Memory diff for {scenarioIdentity}:\n{sb}");
-        }
     }
 }

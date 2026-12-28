@@ -14,19 +14,22 @@ using Spice86.Core.Emulator.IOPorts;
 using Spice86.Core.Emulator.VM;
 using Spice86.Core.Emulator.VM.Clock;
 using Spice86.Core.Emulator.VM.DeviceScheduler;
+using Spice86.Core.Emulator.VM.Input.Recording;
+
 using Spice86.Shared.Emulator.Mouse;
 
 using Xunit;
 
 public sealed class MouseInputTests {
-    private readonly InputEventHub _hub = new();
     private readonly IEmulatedClock _clock = Substitute.For<IEmulatedClock>();
+    private readonly InputEventHub _hub;
     private readonly DeviceScheduler _scheduler;
     private readonly Mouse _mouse;
     private readonly DualPic _pic;
 
     public MouseInputTests() {
         State state = new(CpuModel.INTEL_80286);
+        _hub = new(_clock, state, new Spice86.Core.Emulator.VM.Input.Recording.InputRecording(isEnabled: false), new InputReplay([]));
         IOPortDispatcher ports = new(new(), state, NullLogger.Instance, false);
         _pic = new(ports, state, NullLogger.Instance, false);
         _scheduler = new(_clock, NullLogger.Instance, "Mouse input test");
@@ -106,7 +109,7 @@ public sealed class MouseInputTests {
     }
 
     private void ConsumeMouseIrq() {
-        _pic.ComputeVectorNumber().Should().Be(0x74);
+        (_pic.ComputeVectorNumber()?.VectorNumber).Should().Be(0x74);
         _pic.AcknowledgeInterrupt(12);
     }
 }

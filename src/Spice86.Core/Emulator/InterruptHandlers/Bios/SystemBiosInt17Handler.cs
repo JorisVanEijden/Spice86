@@ -5,6 +5,7 @@ namespace Spice86.Core.Emulator.InterruptHandlers.Bios;
 using Spice86.Core.Emulator.CPU;
 using Spice86.Core.Emulator.Function;
 using Spice86.Core.Emulator.InterruptHandlers.Bios.Structures;
+using Spice86.Core.Emulator.InterruptHandlers.Common.Contracts;
 using Spice86.Core.Emulator.Memory;
 using Spice86.Shared.Interfaces;
 
@@ -24,13 +25,12 @@ public sealed class SystemBiosInt17Handler : InterruptHandler {
     public SystemBiosInt17Handler(IMemory memory,
         IFunctionHandlerProvider functionHandlerProvider,
         Stack stack,
-        State state,
+        State state, ServiceCallEvents serviceCallEvents,
         BiosDataArea biosDataArea,
         ILogger loggerService)
-        : base(memory, functionHandlerProvider, stack, state, loggerService) {
+        : base(memory, functionHandlerProvider, stack, state, serviceCallEvents, loggerService) {
         _biosDataArea = biosDataArea;
         InitializeBiosDataArea();
-        FillDispatchTable();
     }
 
     public override byte VectorNumber => 0x17;
@@ -46,18 +46,13 @@ public sealed class SystemBiosInt17Handler : InterruptHandler {
             if (LoggerService.IsEnabled(LogLevel.Warning)) {
                 LoggerService.LogWarning("BIOS INT17H: Unsupported function AH=0x{Function:X2}", operation);
             }
-            SetCarryFlag(true, true);
+            SetCarryFlag(true);
             return;
         }
 
         Run(operation);
     }
 
-    private void FillDispatchTable() {
-        AddAction(0x00, () => WriteCharacter(true));
-        AddAction(0x01, () => InitializePrinterPort(true));
-        AddAction(0x02, () => GetPrinterStatus(true));
-    }
 
     private void InitializeBiosDataArea() {
         if (_biosDataArea.PortLpt[0] == 0) {
@@ -77,32 +72,58 @@ public sealed class SystemBiosInt17Handler : InterruptHandler {
         }
     }
 
-    private void WriteCharacter(bool calledFromVm) {
-        ushort printerIndex = State.DX;
+    /// <summary>Writes <paramref name="character"/> to printer <paramref name="printerIndex"/> and
+    /// returns the status in AH with CF clear.</summary>
+    public (byte status, bool failed) WriteCharacter(byte character, ushort printerIndex) {
         if (LoggerService.IsEnabled(LogLevel.Trace)) {
             LoggerService.LogTrace("BIOS INT17H: Write character 0x{Character:X2} to printer index {PrinterIndex}",
-                State.AL, printerIndex);
+                character, printerIndex);
         }
 
-        State.AH = PrinterWriteTimeoutStatus;
-        SetCarryFlag(false, calledFromVm);
+        return (PrinterWriteTimeoutStatus, false);
     }
 
-    private void InitializePrinterPort(bool calledFromVm) {
-        if (LoggerService.IsEnabled(LogLevel.Trace)) {
-            LoggerService.LogTrace("BIOS INT17H: Initialize printer index {PrinterIndex}", State.DX);
-        }
-
-        State.AH = PrinterReadyStatus;
-        SetCarryFlag(false, calledFromVm);
+    [InterruptService(0x00, Reads = CpuValues.Ah | CpuValues.Al | CpuValues.Dx, Writes = CpuValues.Ah | CpuValues.Carry, Memory = ServiceMemoryEffect.None,
+        Implementation = nameof(WriteCharacter), Inputs = [CpuValues.Al, CpuValues.Dx])]
+    private void WriteCharacter() {
+        (byte ah, bool carryFlag) = WriteCharacter(State.AL, State.DX);
+        State.AH = ah;
+        SetCarryFlag(carryFlag);
     }
 
-    private void GetPrinterStatus(bool calledFromVm) {
+    /// <summary>Initializes printer port <paramref name="printerIndex"/> and returns the status
+    /// in AH with CF clear.</summary>
+    public (byte status, bool failed) InitializePrinterPort(ushort printerIndex) {
         if (LoggerService.IsEnabled(LogLevel.Trace)) {
-            LoggerService.LogTrace("BIOS INT17H: Get status for printer index {PrinterIndex}", State.DX);
+            LoggerService.LogTrace("BIOS INT17H: Initialize printer index {PrinterIndex}", printerIndex);
         }
 
-        State.AH = PrinterReadyStatus;
-        SetCarryFlag(false, calledFromVm);
+        return (PrinterReadyStatus, false);
+    }
+
+    [InterruptService(0x01, Reads = CpuValues.Ah | CpuValues.Al | CpuValues.Dx, Writes = CpuValues.Ah | CpuValues.Carry, Memory = ServiceMemoryEffect.None,
+        Implementation = nameof(InitializePrinterPort), Inputs = [CpuValues.Dx])]
+    private void InitializePrinterPort() {
+        (byte ah, bool carryFlag) = InitializePrinterPort(State.DX);
+        State.AH = ah;
+        SetCarryFlag(carryFlag);
+    }
+
+    /// <summary>Returns the status of printer <paramref name="printerIndex"/> in AH with CF
+    /// clear.</summary>
+    public (byte status, bool failed) GetPrinterStatus(ushort printerIndex) {
+        if (LoggerService.IsEnabled(LogLevel.Trace)) {
+            LoggerService.LogTrace("BIOS INT17H: Get status for printer index {PrinterIndex}", printerIndex);
+        }
+
+        return (PrinterReadyStatus, false);
+    }
+
+    [InterruptService(0x02, Reads = CpuValues.Ah | CpuValues.Al | CpuValues.Dx, Writes = CpuValues.Ah | CpuValues.Carry, Memory = ServiceMemoryEffect.None,
+        Implementation = nameof(GetPrinterStatus), Inputs = [CpuValues.Dx])]
+    private void GetPrinterStatus() {
+        (byte ah, bool carryFlag) = GetPrinterStatus(State.DX);
+        State.AH = ah;
+        SetCarryFlag(carryFlag);
     }
 }

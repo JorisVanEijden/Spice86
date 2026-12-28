@@ -3,19 +3,19 @@ namespace Spice86.Core.Emulator.Devices.Timer;
 
 
 using Spice86.Core.Emulator.CPU;
+using Spice86.Core.Emulator.Devices;
 using Spice86.Core.Emulator.Devices.ExternalInput;
 using Spice86.Core.Emulator.IOPorts;
 using Spice86.Core.Emulator.VM.Clock;
 using Spice86.Core.Emulator.VM.DeviceScheduler;
 using Spice86.Shared.Interfaces;
 
-using System.Diagnostics;
 
 /// <summary>
 ///     Simulates the three-channel programmable interval timer, wiring channel 0 to the PIC scheduler and channel 2 to
 ///     the PC speaker shim while maintaining deterministic behavior.
 /// </summary>
-public sealed class PitTimer : DefaultIOPortHandler, IPitControl, ITimeMultiplier {
+public sealed class PitTimer : DefaultIOPortHandler, IPitControl, IStatefulDevice<PitTimerState> {
     /// <summary>Underlying clock rate in hertz used by the PIT.</summary>
     public const int PitTickRate = 1193182;
 
@@ -24,10 +24,10 @@ public sealed class PitTimer : DefaultIOPortHandler, IPitControl, ITimeMultiplie
     private const double PeriodOf1KPitTicks = 1000.0 / PitTickRate;
     private const double BinaryCounterMaxValue = 0xffff; // Highest binary count for 16-bit PIT counters
     private const int ByteMask = 0xff; // Eight-bit mask used by the data port state machine
-    private const ushort PitChannel0Port = 0x40; // Read/Write handlers install port 0x40
+    internal const ushort PitChannel0Port = 0x40; // Read/Write handlers install port 0x40
     private const ushort PitChannel1Port = 0x41; // Read handler installs 0x41 (write handler intentionally omitted)
-    private const ushort PitChannel2Port = 0x42; // Read/Write handlers install port 0x42
-    private const ushort PitControlPort = 0x43; // Write handler installs port 0x43
+    internal const ushort PitChannel2Port = 0x42; // Read/Write handlers install port 0x42
+    internal const ushort PitControlPort = 0x43; // Write handler installs port 0x43
 
     // Zero reloads represent the full binary range (65536 ticks), while BCD mode is capped at 9999.
     private const int MaxBcdCount = 9999;
@@ -42,7 +42,6 @@ public sealed class PitTimer : DefaultIOPortHandler, IPitControl, ITimeMultiplie
 
     // Three PIT channels are supported. Each uses the same state machine while addressing distinct peripherals.
     private readonly PitChannel[] _pitChannels = new PitChannel[3];
-    private readonly WallClock _wallClock;
 
     private bool _isChannel2GateHigh;
 
@@ -53,7 +52,6 @@ public sealed class PitTimer : DefaultIOPortHandler, IPitControl, ITimeMultiplie
     private bool _latchedTimerStatusLocked;
 
     // TODO: Implement time Multiplier
-    private double _timeMultiplier = 1.0;
 
     /// <summary>
     ///     Initializes a new PIT instance and installs I/O handlers for all timer ports.
@@ -74,17 +72,10 @@ public sealed class PitTimer : DefaultIOPortHandler, IPitControl, ITimeMultiplie
         _pcSpeaker = pcSpeaker;
         _scheduler = scheduler;
         _clock = clock;
-        _wallClock = new WallClock();
-        SystemStartTime = _wallClock.UtcNow;
 
         InstallHandlers();
         InitializeChannels();
     }
-
-    /// <summary>
-    ///     Gets the UTC timestamp captured when the timer instance was constructed.
-    /// </summary>
-    public DateTime SystemStartTime { get; }
 
     // Channel 0
     // ~~~~~~~~~
@@ -113,7 +104,7 @@ public sealed class PitTimer : DefaultIOPortHandler, IPitControl, ITimeMultiplie
     /// <inheritdoc />
     public override byte ReadByte(ushort port) {
         return port switch {
-            PitChannel0Port or PitChannel1Port or PitChannel2Port => (byte)ReadLatch(port),
+            PitChannel0Port or PitChannel1Port or PitChannel2Port => ReadChannelData(port - PitChannel0Port),
             _ => base.ReadByte(port)
         };
     }
@@ -122,16 +113,91 @@ public sealed class PitTimer : DefaultIOPortHandler, IPitControl, ITimeMultiplie
     public override void WriteByte(ushort port, byte value) {
         switch (port) {
             case PitChannel0Port:
+                WriteChannelData(0, value);
+                break;
             case PitChannel2Port:
-                WriteLatch(port, value);
+                WriteChannelData(2, value);
                 break;
             case PitControlPort:
-                HandleControlPortWrite(port, value);
+                WriteControlWord(value);
                 break;
             default:
                 base.WriteByte(port, value);
                 break;
         }
+    }
+
+    /// <summary>
+    ///     Reads the counter of channel <paramref name="channel"/> through its data port, applying the
+    ///     two-step read state machine (status byte first when latched, BCD conversion, access-mode
+    ///     transitions).
+    /// </summary>
+    /// <param name="channel">The channel index, 0 to 2.</param>
+    /// <returns>The byte the channel's data port returns.</returns>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="channel"/> is not 0, 1 or 2.</exception>
+    public byte ReadChannelData(int channel) {
+        if (channel is < 0 or > 2) {
+            throw new ArgumentOutOfRangeException(nameof(channel), channel,
+                "The PIT has channels 0 to 2.");
+        }
+        return (byte)ReadLatch((ushort)(PitChannel0Port + channel));
+    }
+
+    /// <summary>
+    ///     Writes a byte to the data port of channel <paramref name="channel"/>: updates the staged
+    ///     write latch per the access mode and, once a full word is loaded, reloads the running counter
+    ///     and notifies the channel consumer (IRQ0 events for channel 0, the PC speaker for channel 2).
+    ///     Channel 1 has no write handler and is refused.
+    /// </summary>
+    /// <param name="channel">The channel index, 0 or 2.</param>
+    /// <param name="value">The byte to write.</param>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="channel"/> is not 0 or 2.</exception>
+    public void WriteChannelData(int channel, byte value) {
+        if (channel is not (0 or 2)) {
+            throw new ArgumentOutOfRangeException(nameof(channel), channel,
+                "Only PIT channels 0 and 2 have a writable data port.");
+        }
+        WriteLatch((ushort)(PitChannel0Port + channel), value);
+    }
+
+    /// <summary>
+    ///     Writes a control word to the mode/control register (port 0x43): a channel-select command
+    ///     programs one channel, a read-back command latches counters or status bytes.
+    /// </summary>
+    /// <param name="value">The control word to write.</param>
+    public void WriteControlWord(byte value) {
+        HandleControlPortWrite(PitControlPort, value);
+    }
+
+    /// <summary>
+    ///     Programs channel <paramref name="channel"/> with <paramref name="controlWord"/> then loads
+    ///     <paramref name="divisor"/> low byte first, as the port sequence
+    ///     <c>out 0x43, controlWord; out 0x40+channel, low; out 0x40+channel, high</c> does.
+    /// </summary>
+    /// <param name="channel">The channel index, 0 or 2.</param>
+    /// <param name="controlWord">The control word selecting the channel, low/high access and mode.</param>
+    /// <param name="divisor">The 16-bit reload value; zero means 65536.</param>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="channel"/> is not 0 or 2.</exception>
+    /// <exception cref="ArgumentException"><paramref name="controlWord"/> does not select
+    ///     <paramref name="channel"/> with low/high access.</exception>
+    public void ProgramChannel(int channel, byte controlWord, ushort divisor) {
+        if (channel is not (0 or 2)) {
+            throw new ArgumentOutOfRangeException(nameof(channel), channel,
+                "Only PIT channels 0 and 2 can be programmed.");
+        }
+        if ((controlWord >> 6) != channel) {
+            throw new ArgumentException(
+                $"Control word 0x{controlWord:X2} selects channel {controlWord >> 6}, not {channel}.",
+                nameof(controlWord));
+        }
+        if (((controlWord >> 4) & 0x03) != 0x03) {
+            throw new ArgumentException(
+                $"Control word 0x{controlWord:X2} does not select low/high access.",
+                nameof(controlWord));
+        }
+        WriteControlWord(controlWord);
+        WriteChannelData(channel, (byte)divisor);
+        WriteChannelData(channel, (byte)(divisor >> 8));
     }
 
     /// <summary>
@@ -209,23 +275,6 @@ public sealed class PitTimer : DefaultIOPortHandler, IPitControl, ITimeMultiplie
     /// </summary>
     /// <returns>True when the OUT signal is high; otherwise, false.</returns>
     public bool IsChannel2OutputHigh => IsChannelOutputHigh(Channel2);
-
-    /// <summary>
-    ///     Adjusts the PIT time multiplier applied to subsequent scheduling operations.
-    /// </summary>
-    /// <param name="value">Multiplier greater than zero to speed up (&gt; 1) or slow down (&lt; 1) the emulation.</param>
-    /// <remarks>Non-positive inputs reset the multiplier to its neutral value (1.0).</remarks>
-    public void SetTimeMultiplier(double value) {
-        if (value <= 0) {
-            _loggerService.LogWarning("Requested time multiplier {Multiplier} is negative; reverting to 1.0.", value);
-            _timeMultiplier = 1.0;
-            return;
-        }
-
-        _loggerService.LogDebug("Time multiplier set to {Multiplier}", value);
-
-        _timeMultiplier = value;
-    }
 
     /// <summary>
     ///     Restores all channels to their power-on configuration and reschedules channel 0.
@@ -819,53 +868,96 @@ public sealed class PitTimer : DefaultIOPortHandler, IPitControl, ITimeMultiplie
     }
 
     /// <summary>
-    ///     Gets the number of milliseconds that have elapsed since <see cref="SystemStartTime" />.
+    ///     Captures the complete state of the three channels, the latched status byte, the channel 2 gate and
+    ///     the channel 0 event queued in the scheduler.
     /// </summary>
-    /// <returns>Elapsed milliseconds.</returns>
-    public long GetTicks() {
-        return (long)(_wallClock.UtcNow - SystemStartTime).TotalMilliseconds;
+    /// <remarks>
+    ///     Unlike <see cref="GetChannelSnapshot" />, the result holds everything <see cref="RestoreState" />
+    ///     needs.
+    /// </remarks>
+    /// <returns>The state of the timer.</returns>
+    public PitTimerState CaptureState() {
+        double now = PicFullIndex;
+        double? channel0EventTime = _scheduler.GetNextEventTime(PitChannel0Event);
+        double? channel0EventDelay = channel0EventTime is null ? null : channel0EventTime.Value - now;
+        return new PitTimerState(
+            CaptureChannelState(Channel0),
+            CaptureChannelState(Channel1),
+            CaptureChannelState(Channel2),
+            _isChannel2GateHigh,
+            _latchedTimerStatus,
+            _latchedTimerStatusLocked,
+            now,
+            channel0EventDelay);
     }
 
     /// <summary>
-    ///     Gets the number of microseconds that have elapsed since <see cref="SystemStartTime" />.
+    ///     Puts the timer back in a captured state.
     /// </summary>
-    /// <returns>Elapsed microseconds.</returns>
-    public long GetTicksUs() {
-        return (long)((_wallClock.UtcNow - SystemStartTime).TotalMilliseconds * 1000.0);
+    /// <remarks>
+    ///     <para>
+    ///         Each channel's period start is moved by the time that passed on the emulated clock since the
+    ///         capture, so a counter read right after the restore returns what it returned right after the
+    ///         capture. The channel 0 event is removed from the scheduler and queued again as far ahead as it
+    ///         was at capture.
+    ///     </para>
+    ///     <para>
+    ///         The IRQ 0 line is not touched: restore the interrupt controller's state for that. The PC speaker
+    ///         is not told about channel 2's restored divisor and mode, so the speaker keeps the sound it had.
+    ///         The time multiplier is a setting and is left as it is.
+    ///     </para>
+    /// </remarks>
+    /// <param name="state">State captured by <see cref="CaptureState" />.</param>
+    public void RestoreState(PitTimerState state) {
+        double now = PicFullIndex;
+        double elapsedSinceCapture = now - state.CapturedAtMs;
+        RestoreChannelState(ref Channel0, state.Channel0, elapsedSinceCapture);
+        RestoreChannelState(ref Channel1, state.Channel1, elapsedSinceCapture);
+        RestoreChannelState(ref Channel2, state.Channel2, elapsedSinceCapture);
+        _isChannel2GateHigh = state.IsChannel2GateHigh;
+        _latchedTimerStatus = state.LatchedTimerStatus;
+        _latchedTimerStatusLocked = state.LatchedTimerStatusLocked;
+
+        _scheduler.RemoveEvents(PitChannel0Event);
+        if (state.Channel0EventDelayMs is { } channel0EventDelay) {
+            _scheduler.AddEvent(PitChannel0Event, channel0EventDelay);
+        }
     }
 
-    /// <summary>
-    ///     Computes the difference between two monotonic tick readings.
-    /// </summary>
-    /// <param name="newTicks">Later tick value.</param>
-    /// <param name="oldTicks">Earlier tick value.</param>
-    /// <returns>Difference in ticks.</returns>
-    public static long GetTicksDiff(long newTicks, long oldTicks) {
-        Debug.Assert(newTicks >= oldTicks);
-        return newTicks - oldTicks;
+    private static PitChannelState CaptureChannelState(in PitChannel channel) {
+        return new PitChannelState(
+            channel.Count,
+            channel.Delay,
+            channel.Start,
+            channel.ReadLatch,
+            channel.WriteLatch,
+            channel.Mode,
+            channel.ReadMode,
+            channel.WriteMode,
+            channel.Bcd,
+            channel.GoReadLatch,
+            channel.ModeChanged,
+            channel.CounterStatusSet,
+            channel.Counting,
+            channel.UpdateCount);
     }
 
-    // Many subsystems (focus management, overlay logging, IPX networking, serial timeouts, MIDI SysEx pacing) call
-    // GetTicksSince to benchmark elapsed milliseconds.
-    /// <summary>
-    ///     Calculates elapsed milliseconds relative to a prior <see cref="GetTicks" /> reading.
-    /// </summary>
-    /// <param name="oldTicks">Reference tick value in milliseconds.</param>
-    /// <returns>Elapsed milliseconds.</returns>
-    public long GetTicksSince(long oldTicks) {
-        long now = GetTicks();
-        return GetTicksDiff(now, oldTicks);
-    }
-
-    // The main timing loop tracks microsecond sleep durations with GetTicksUsSince to refine the scheduler.
-    /// <summary>
-    ///     Calculates elapsed microseconds relative to a prior <see cref="GetTicksUs" /> reading.
-    /// </summary>
-    /// <param name="oldTicks">Reference tick value in microseconds.</param>
-    /// <returns>Elapsed microseconds.</returns>
-    public long GetTicksUsSince(long oldTicks) {
-        long now = GetTicksUs();
-        return GetTicksDiff(now, oldTicks);
+    private static void RestoreChannelState(ref PitChannel channel, PitChannelState state,
+        double elapsedSinceCapture) {
+        channel.Count = state.Count;
+        channel.Delay = state.Delay;
+        channel.Start = state.Start + elapsedSinceCapture;
+        channel.ReadLatch = state.ReadLatch;
+        channel.WriteLatch = state.WriteLatch;
+        channel.Mode = state.Mode;
+        channel.ReadMode = state.ReadMode;
+        channel.WriteMode = state.WriteMode;
+        channel.Bcd = state.Bcd;
+        channel.GoReadLatch = state.GoReadLatch;
+        channel.ModeChanged = state.ModeChanged;
+        channel.CounterStatusSet = state.CounterStatusSet;
+        channel.Counting = state.Counting;
+        channel.UpdateCount = state.UpdateCount;
     }
 
     [Flags]

@@ -3,6 +3,7 @@
 using FluentAssertions;
 
 using Spice86.Core.CLI;
+using Spice86.Shared.Emulator.Memory;
 using Spice86.Tests.AsmFixtures;
 using Spice86.Tests.Dos.FileSystem;
 using Spice86.Tests.Utility;
@@ -27,6 +28,39 @@ public class DosBatchRoutingIntegrationTests {
     public void RunBatchScenario_Interpreted(string scenarioIdentity) {
         AsmScenario scenario = AsmScenarioCatalog.DosScenario(scenarioIdentity);
         AsmFixtureRunner.RunScenario(scenario, JitMode.InterpretedOnly);
+    }
+
+    /// <summary>
+    /// A terminate's batch-launch resume is a recorded run fact: the CFG reload dump carries it and
+    /// the reloading run merges it before the program runs again.
+    /// </summary>
+    [Fact]
+    public void TerminateResumeTargetsSurviveCfgReload() {
+        using TempFile recordedDataDirectory = new(nameof(TerminateResumeTargetsSurviveCfgReload));
+        AsmScenario scenario = AsmScenarioCatalog.TsrBatchContinues();
+        using AsmRunScope scope = scenario.Prepare();
+        AsmFixture fixture = scope.Fixture;
+        AsmRunSettings settings = fixture.Settings with { RecordedDataDirectory = recordedDataDirectory.Path };
+
+        IReadOnlySet<SegmentedAddress> firstRunTargets;
+        using (AsmFixtureRun run = AsmFixtureRunner.RunEmulated(
+                new AsmFixture(settings, [], fixture.AssertResult), JitMode.InterpretedOnly)) {
+            firstRunTargets = run.DependencyInjection.GeneratorInputsCollector
+                .Capture(run.Machine.CfgCpu.ExecutionContextManager).HardwareInterrupts.TerminateResumeTargets;
+        }
+
+        firstRunTargets.Should().NotBeEmpty(
+            "the batch launch of WRITER.COM after the TSR terminates records a resume target");
+
+        // AsmFixtureRun builds the emulator without running the program: the reload merged the
+        // dump's targets before the program runs again.
+        using AsmFixtureRun reloaded = new(
+            (settings with { ReloadCfgGraph = true }).CreateEmulatedCreator(JitMode.InterpretedOnly),
+            new AsmRunScope());
+        reloaded.DependencyInjection.GeneratorInputsCollector
+            .Capture(reloaded.Machine.CfgCpu.ExecutionContextManager).HardwareInterrupts.TerminateResumeTargets
+            .Should().Contain(firstRunTargets,
+                "the reloading run merged the terminate-resume targets the dump recorded");
     }
 
     /// <summary>
@@ -57,7 +91,6 @@ public class DosBatchRoutingIntegrationTests {
 
         using Spice86Creator creator = new(
             binName: startBatchPath,
-            enablePit: false,
             maxCycles: 1000L,
             installInterruptVectors: true,
             cDrive: tempDir);
@@ -72,4 +105,5 @@ public class DosBatchRoutingIntegrationTests {
         spice86.Machine.Memory.UInt8[0x7C00 + 0x42].Should().Be(0xBE, "the mounted boot image must be the one loaded at 0000:7C00");
         spice86.Machine.Memory.UInt8[0x7C00 + 0x43].Should().Be(0xEF, "the mounted boot image must be the one loaded at 0000:7C00");
     }
+
 }

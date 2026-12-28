@@ -38,9 +38,11 @@ using Spice86.Core.Emulator.Devices.Video;
 using Spice86.Core.Emulator.Function;
 using Spice86.Core.Emulator.Http;
 using Spice86.Core.Emulator.ReverseEngineer.FunctionPartitioning;
+using Spice86.Core.Emulator.ReverseEngineer.FunctionPartitioning.Model;
 using Spice86.Core.Emulator.InterruptHandlers.Bios;
 using Spice86.Core.Emulator.InterruptHandlers.Bios.Structures;
 using Spice86.Core.Emulator.InterruptHandlers.Common.Callback;
+using Spice86.Core.Emulator.InterruptHandlers.Common.Contracts;
 using Spice86.Core.Emulator.InterruptHandlers.Common.MemoryWriter;
 using Spice86.Core.Emulator.InterruptHandlers.Common.RoutineInstall;
 using Spice86.Core.Emulator.InterruptHandlers.Dos.Ems;
@@ -51,6 +53,7 @@ using Spice86.Core.Emulator.InterruptHandlers.SystemClock;
 using Spice86.Core.Emulator.InterruptHandlers.Timer;
 using Spice86.Core.Emulator.InterruptHandlers.VGA;
 using Spice86.Core.Emulator.IOPorts;
+using Spice86.Core.Emulator.LoadableFile;
 using Spice86.Core.Emulator.Mcp;
 using Spice86.Core.Emulator.Memory;
 using Spice86.Core.Emulator.Memory.Mmu;
@@ -58,13 +61,16 @@ using Spice86.Core.Emulator.OperatingSystem;
 using Spice86.Core.Emulator.OperatingSystem.Structures;
 using Spice86.Core.Emulator.StateSerialization;
 using Spice86.Core.Emulator.StateSerialization.CfgReload;
+using Spice86.Core.Emulator.ReverseEngineer;
 using Spice86.Core.Emulator.ReverseEngineer.ControlFlowGraph;
 using Spice86.Core.Emulator.ReverseEngineer.CfgCodeGeneration;
+using Spice86.Core.Emulator.ReverseEngineer.CfgCodeGeneration.Ir;
 using Spice86.Core.Emulator.VM;
 using Spice86.Core.Emulator.VM.Breakpoint;
 using Spice86.Core.Emulator.VM.Clock;
 using Spice86.Core.Emulator.VM.CpuSpeedLimit;
 using Spice86.Core.Emulator.VM.DeviceScheduler;
+using Spice86.Core.Emulator.VM.Input.Recording;
 using Spice86.Shared.Diagnostics;
 using Spice86.Shared.Emulator.Memory;
 using Spice86.Shared.Emulator.VM.Breakpoint.Serializable;
@@ -89,6 +95,18 @@ public class Spice86DependencyInjection : IDisposable {
     public ProgramExecutor ProgramExecutor { get; }
 
     /// <summary>
+    /// The single reporter the recorded-data dump logs its phases and steps through. Exposed so the
+    /// GUI can show dump progress and tests can subscribe to dump events.
+    /// </summary>
+    public DumpProgressReporter DumpProgressReporter { get; }
+
+    /// <summary>
+    /// The serializer that reads and writes the recorded-data dumps. Exposed so tests can run the
+    /// writer directly.
+    /// </summary>
+    internal EmulatorStateSerializer EmulatorStateSerializer { get; }
+
+    /// <summary>
     /// Gets the headless GUI instance when running in headless mode, or <c>null</c> in UI mode.
     /// </summary>
     public HeadlessGui? HeadlessGui => _gui as HeadlessGui;
@@ -107,16 +125,27 @@ public class Spice86DependencyInjection : IDisposable {
     /// </summary>
     public FunctionCatalogue FunctionCatalogue { get; }
 
+
+    /// <summary>The mouse state shared between the mouse device, the driver and the GUI.</summary>
+    public SharedMouseData SharedMouseData { get; }
+
+    /// <summary>The collector that captures the machine inputs a CFG snapshot partitioning needs.</summary>
+    internal GeneratorInputsCollector GeneratorInputsCollector { get; }
+
     /// <summary>
     /// The single id allocator shared by all CFG nodes. Exposed so tests can verify allocator seeding after reload.
     /// </summary>
     public SequentialIdAllocator CfgIdAllocator { get; }
+
+
+
 
     private readonly McpHttpHost? _mcpHttpTransport;
     private readonly DeviceSchedulerThread? _vgaTimingThread;
     private readonly CfgNodeExecutionCompiler _cfgNodeExecutionCompiler;
     private readonly IShutdownCoordinator _shutdownCoordinator;
     private readonly DebuggerTabRegistry _debuggerTabRegistry;
+    private readonly DumpProgressUiService? _dumpProgressUiService;
     private bool _disposed;
 
     public Spice86DependencyInjection(Configuration configuration)
@@ -141,7 +170,7 @@ public class Spice86DependencyInjection : IDisposable {
         // Create folder for emulator state serialization / deserialization
         EmulatorStateSerializationFolderFactory emulatorStateSerializationFolderFactory = new(_loggerService);
         EmulatorStateSerializationFolder emulatorStateSerializationFolder =
-            emulatorStateSerializationFolderFactory.ComputeFolder(configuration.Exe, configuration.RecordedDataDirectory);
+            emulatorStateSerializationFolderFactory.ComputeFolder(configuration);
 
         IPauseHandler pauseHandler = new PauseHandler(loggerService);
 
@@ -230,8 +259,9 @@ public class Spice86DependencyInjection : IDisposable {
 
         DateTimeOffset clockStartTime = configuration.ClockStartTime ?? DateTimeOffset.UtcNow;
         IEmulatedClock emulatedClock = configuration.InstructionTimeScale != null
-            ? new CyclesClock(state, configuration.InstructionTimeScale.Value, configuration.ClockJitterSeed, clockStartTime)
-            : new EmulatedClock(configuration.ClockJitterSeed, clockStartTime);
+            ? new CyclesClock(state, configuration.InstructionTimeScale.Value, configuration.ClockJitterSeed, clockStartTime, loggerService)
+            : new EmulatedClock(configuration.ClockJitterSeed, clockStartTime, loggerService);
+        emulatedClock.SetTimeMultiplier(configuration.TimeMultiplier);
         _emulatedClock = emulatedClock;
         // Register clock and limiter to pause/resume events. Capture the clock through a local rather than the
         // field so the event delegates do not close over this Spice86DependencyInjection instance: the pause
@@ -244,6 +274,11 @@ public class Spice86DependencyInjection : IDisposable {
         FloppyDiskTimingService floppyDiskTimingService = new(state, _emulatedClock, emulationLoopScheduler, FloppyDiskSpeed.Maximum);
 
         var dualPic = new DualPic(ioPortDispatcher, state, loggerService, configuration.FailOnUnhandledPort);
+        GeneratedCodeSelection.Resolved generatedCodeSelection =
+            GeneratedCodeSelection.Resolve(configuration.GeneratedCode);
+        InstalledInterruptHandlers installedInterruptHandlers =
+            new(dualPic.EnumerateHardwareInterruptVectorNumbers());
+        ServiceCallEvents serviceCallEvents = installedInterruptHandlers.ServiceCallEvents;
 
         if (configuration.InitializeDOS is false) {
             loggerService.LogInformation("Masking all PIC IRQs...");
@@ -318,14 +353,18 @@ public class Spice86DependencyInjection : IDisposable {
         }
 
         CfgNodeExecutionCompilerMonitor cfgNodeExecutionCompilerMonitor = new(loggerService);
-        CfgNodeExecutionCompiler cfgNodeExecutionCompiler = new(cfgNodeExecutionCompilerMonitor, loggerService, configuration.JitMode);
+        CfgNodeExecutionCompiler cfgNodeExecutionCompiler = new(cfgNodeExecutionCompilerMonitor, loggerService, configuration.JitMode,
+            configuration.JitGeneratorIr ? new GeneratorIrRoundTrip() : new IdentityExecutionAstRewriter(),
+            configuration.JitGeneratorIr);
         _cfgNodeExecutionCompiler = cfgNodeExecutionCompiler;
 
         SequentialIdAllocator cfgIdAllocator = new();
         CfgIdAllocator = cfgIdAllocator;
         CfgCpu cfgCpu = new(memory, state, ioPortDispatcher, callbackHandler,
             dualPic, emulatorBreakpointsManager, pauseHandler, functionCatalogue,
-            configuration.UseCodeOverrideOption, configuration.FailOnInvalidOpcode, configuration.AllowIvtAddress0, configuration.EnableSpeculativeCfgExploration, loggerService, loggerState, cfgNodeExecutionCompiler, cfgIdAllocator, cpuHeavyLogger);
+            configuration.UseCodeOverrideOption, configuration.FailOnInvalidOpcode, configuration.AllowIvtAddress0, configuration.HltStopsEmulation, configuration.EnableSpeculativeCfgExploration, loggerService, loggerState, cfgNodeExecutionCompiler, cfgIdAllocator, cpuHeavyLogger);
+        DiscoveryQueue discoveryQueue = cfgCpu.CfgNodeFeeder.DiscoveryQueue;
+        discoveryQueue.EntryPointDecoded += cfgCpu.ExecutionContextManager.RegisterEntryPoint;
 
         if (loggerService.IsEnabled(LogLevel.Information)) {
             loggerService.LogInformation("CfgCpu created...");
@@ -370,38 +409,46 @@ public class Spice86DependencyInjection : IDisposable {
             biosDataArea, vgaRom, videoState,
             bootUpInTextMode: configuration.InitializeDOS is not false);
         VgaBios vgaBios = new VgaBios(memory, cfgCpu, stack,
-            state, vgaFunctionality, biosDataArea, loggerService);
+            state, serviceCallEvents, vgaFunctionality, biosDataArea, loggerService);
 
         if (loggerService.IsEnabled(LogLevel.Information)) {
             loggerService.LogInformation("Video card support classes created...");
         }
 
         BiosEquipmentDeterminationInt11Handler biosEquipmentDeterminationInt11Handler = new(memory,
-            cfgCpu, stack, state, loggerService);
+            cfgCpu, stack, state, serviceCallEvents, loggerService);
         SystemBiosInt12Handler systemBiosInt12Handler = new(memory, cfgCpu, stack,
-            state, biosDataArea, loggerService);
+            state, serviceCallEvents, biosDataArea, loggerService);
 
         // memoryAsmWriter is common to InterruptInstaller and
         // AssemblyRoutineInstaller so that they both write at the
         // same address (Bios Segment F000)
+        LoadedImageRegistry loadedImageRegistry = new();
         MemoryAsmWriter memoryAsmWriter = new(memory,
             new SegmentedAddress(
                 configuration.ProvidedAsmHandlersSegment, 0),
-            callbackHandler);
+            callbackHandler) {
+            ImageRegistry = loadedImageRegistry
+        };
 
         SharedMouseData sharedMouseData = new();
+        SharedMouseData = sharedMouseData;
+
+        // The facts DOS and the mouse driver record during the run: a CFG reload merges the facts
+        // of the dumped run back in before the program runs again.
+        RecordedRunFacts recordedRunFacts = new();
 
         SystemBiosInt15Handler systemBiosInt15Handler = new(configuration, memory,
-            cfgCpu, stack, state, a20Gate, biosDataArea, emulationLoopScheduler,
+            cfgCpu, stack, state, serviceCallEvents, a20Gate, biosDataArea, emulationLoopScheduler,
             ioPortDispatcher, loggerService, configuration.InitializeDOS is not false);
         SystemBiosInt14Handler systemBiosInt14Handler = new(memory,
-            cfgCpu, stack, state, biosDataArea, ioPortDispatcher, loggerService);
+            cfgCpu, stack, state, serviceCallEvents, biosDataArea, ioPortDispatcher, loggerService);
         SystemBiosInt17Handler systemBiosInt17Handler = new(memory,
-            cfgCpu, stack, state, biosDataArea, loggerService);
+            cfgCpu, stack, state, serviceCallEvents, biosDataArea, loggerService);
 
         SystemClockInt1AHandler systemClockInt1AHandler = new(memory, biosDataArea,
-            realTimeClock, cfgCpu, stack, state, loggerService);
-        RtcInt70Handler rtcInt70Handler = new(memory, cfgCpu, stack, state,
+            realTimeClock, cfgCpu, stack, state, serviceCallEvents, loggerService);
+        RtcInt70Handler rtcInt70Handler = new(memory, cfgCpu, stack, state, serviceCallEvents,
             dualPic, biosDataArea, ioPortDispatcher, loggerService);
 
         if (loggerService.IsEnabled(LogLevel.Information)) {
@@ -447,17 +494,34 @@ public class Spice86DependencyInjection : IDisposable {
 
         ListingExporter listingExporter = new(cfgCpu, nodeToString);
 
+        ChangedMemoryMap changedMemoryMap = new(memory, memoryReadWriteBreakpoints, loadedImageRegistry);
+        InterruptInstaller interruptInstaller = new(interruptVectorTable, memoryAsmWriter,
+            functionCatalogue, loggerState, installedInterruptHandlers);
+        AssemblyRoutineInstaller assemblyRoutineInstaller =
+            new AssemblyRoutineInstaller(memoryAsmWriter, functionCatalogue);
+
         ExecutionAddressesExtractor executionAddressesExtractor = new(cfgCpu, executionAddresses);
         CfgBlockGraphExporter cfgBlockGraphExporter = new();
         CfgFunctionPartitioner cfgFunctionPartitioner = new();
-        CfgCpuSnapshotBuilder cfgCpuSnapshotBuilder = new(cfgBlockGraphExporter, cfgFunctionPartitioner, functionCatalogue, loggerService);
+        GeneratorInputsCollector generatorInputsCollector = new(installedInterruptHandlers,
+            interruptVectorTable, callbackHandler, loadedImageRegistry, recordedRunFacts,
+            changedMemoryMap, memory, ioPortDispatcher, configuration.ProgramEntryPointSegment);
+        GeneratorInputsCollector = generatorInputsCollector;
+        CfgCpuSnapshotBuilder cfgCpuSnapshotBuilder = new(cfgBlockGraphExporter, cfgFunctionPartitioner,
+            functionCatalogue, generatorInputsCollector, loggerService);
         CfgBlocksJsonExporter cfgBlocksJsonExporter = new(cfgCpuSnapshotBuilder);
-        CfgCSharpDumper cfgCSharpDumper = new(new CfgCSharpGenerator(), loggerService);
+        GeneratorOptions generatorOptions = generatedCodeSelection.ToOptions();
+        CfgCSharpDumper cfgCSharpDumper = new(new CfgCSharpGenerator(generatorOptions,
+            maxLinesPerFile: CfgCSharpGenerator.MaxLinesPerFile), loggerService);
+        DumpProgressReporter dumpProgressReporter = new(loggerService, new SystemTimeProvider());
+        DumpProgressReporter = dumpProgressReporter;
+        InputRecording inputRecording = new(isEnabled: configuration.ReproducibleRun is not null);
         EmulationStateDataWriter emulationStateDataWriter = new(state, executionAddressesExtractor, memoryDataExporter,
-            listingExporter, cfgCpuSnapshotBuilder, cfgBlocksJsonExporter, cfgCSharpDumper, cfgCpu.ExecutionContextManager, functionCatalogue, emulatorStateSerializationFolder, emulatorBreakpointsManager,
-            configuration, cfgCpu.CfgNodeFeeder.NodeIndex, loggerService);
+            listingExporter, cfgCpuSnapshotBuilder, changedMemoryMap, cfgBlocksJsonExporter, cfgCSharpDumper, cfgCpu.ExecutionContextManager, functionCatalogue, emulatorStateSerializationFolder, emulatorBreakpointsManager,
+            configuration, cfgCpu.CfgNodeFeeder.NodeIndex, discoveryQueue, recordedRunFacts, inputRecording, dumpProgressReporter, loggerService);
         EmulatorStateSerializer emulatorStateSerializer = new(emulatorStateSerializationFolder,
             emulationStateDataReader, emulationStateDataWriter);
+        EmulatorStateSerializer = emulatorStateSerializer;
 
         SerializableUserBreakpointCollection deserializedUserBreakpoints =
             emulationStateDataReader.ReadBreakpointsFromFileOrCreate();
@@ -468,12 +532,12 @@ public class Spice86DependencyInjection : IDisposable {
 
         BiosKeyboardBuffer biosKeyboardBuffer = new BiosKeyboardBuffer(memory, biosDataArea);
         KeyboardInt16Handler keyboardInt16Handler = new(
-            memory, ioPortDispatcher, biosDataArea, cfgCpu, stack, state, loggerService,
+            memory, ioPortDispatcher, biosDataArea, cfgCpu, stack, state, serviceCallEvents, loggerService,
             biosKeyboardBuffer);
 
         ExpandedMemoryManager? emsManager = null;
         if (configuration.Ems is not false || configuration.Xms is not false) {
-            emsManager = new ExpandedMemoryManager(memory, cfgCpu, stack, state, loggerService);
+            emsManager = new ExpandedMemoryManager(memory, cfgCpu, stack, state, serviceCallEvents, loggerService);
         }
 
         DosOptions dosOptions = RuntimeOptionsMapper.ToDosOptions(configuration, dosRuntimeState);
@@ -483,7 +547,8 @@ public class Spice86DependencyInjection : IDisposable {
             new Dictionary<string, string> {
                 { "BLASTER", soundBlaster.BlasterString } }, ioPortDispatcher, loggerService,
             floppyDiskTimingService,
-            mixer, driveActivityNotifier, a20Gate, memoryAsmWriter, emsManager);
+            mixer, driveActivityNotifier, a20Gate, memoryAsmWriter, callbackHandler, emsManager,
+            loadedImageRegistry, emulatedClock, serviceCallEvents, recordedRunFacts);
 
         if (configuration.Xms is not false && loggerService.IsEnabled(LogLevel.Information)) {
             loggerService.LogInformation("DOS XMS driver created...");
@@ -491,55 +556,57 @@ public class Spice86DependencyInjection : IDisposable {
 
         EmulatorMcpServices emulatorMcpServices = new(memory, state, functionCatalogue, cfgCpu,
             ioPortDispatcher, vgaRenderer, pauseHandler, emsManager, dos.Xms,
-            emulatorBreakpointsManager, cfgBlocksJsonExporter, loggerService);
+            emulatorBreakpointsManager, cfgBlocksJsonExporter, emulatorStateSerializer, loggerService);
 
         DmaChannel fdcDmaChannel = dmaSystem.GetChannel(2)
             ?? throw new InvalidOperationException("DMA channel 2 unavailable for Floppy Disk Controller.");
         FloppyDiskTransferService floppyDiskTransferService = new(dos.DosDriveManager, fdcDmaChannel, driveActivityNotifier, floppyDiskTimingService);
-        FloppyDiskController floppyDiskController = new(state, ioPortDispatcher,
+        _ = new FloppyDiskController(state, ioPortDispatcher,
             configuration.FailOnUnhandledPort, loggerService, dualPic, floppyDiskTransferService);
         SystemBiosInt13Handler systemBiosInt13Handler = new(memory,
-            cfgCpu, stack, state, dos.DosDriveManager, driveActivityNotifier, floppyDiskTimingService, loggerService);
+            cfgCpu, stack, state, serviceCallEvents, dos.DosDriveManager, driveActivityNotifier, floppyDiskTimingService, loggerService);
 
         if (loggerService.IsEnabled(LogLevel.Information)) {
             loggerService.LogInformation("Floppy controller and BIOS disk handler created...");
         }
 
-        MainWindowViewModel? mainWindowViewModel = null;
-        UIDispatcher? uiDispatcher = null;
-        HostStorageProvider? hostStorageProvider = null;
-        TextClipboard? textClipboard = null;
-        EmulatorDisplayViewModel? displayViewModel = null;
-        PerformanceViewModel? performanceViewModel = null;
-        IExceptionHandler? exceptionHandler = null;
+        ManualDumpRunner manualDumpRunner = new();
+        MainWindowServices? mainWindowServices = null;
+        InputReplay inputReplay = new(emulationStateDataReader.ReadInputRecordingOrEmpty(configuration.ReplayInput));
         InputEventHub inputEventHub;
 
         if (mainWindow != null) {
-            uiDispatcher = new UIDispatcher(Dispatcher.UIThread);
-            hostStorageProvider = new HostStorageProvider(
-                mainWindow.StorageProvider, emulatorStateSerializer);
-            textClipboard = new TextClipboard(mainWindow.Clipboard);
+            UIDispatcher uiDispatcher = new UIDispatcher(Dispatcher.UIThread);
+            HostStorageProvider hostStorageProvider = new HostStorageProvider(
+                mainWindow.StorageProvider, emulatorStateSerializer, manualDumpRunner);
+            TextClipboard textClipboard = new TextClipboard(mainWindow.Clipboard);
 
             PerformanceTracker performanceTracker = new PerformanceTracker(new SystemTimeProvider());
-            performanceViewModel = new PerformanceViewModel(
+            PerformanceViewModel performanceViewModel = new PerformanceViewModel(
                 state, pauseHandler, uiDispatcher, performanceTracker);
 
-            exceptionHandler = configuration.HeadlessMode switch {
+            IExceptionHandler exceptionHandler = configuration.HeadlessMode switch {
                 null => new MainWindowExceptionHandler(pauseHandler),
                 _ => new HeadlessModeExceptionHandler(uiDispatcher)
             };
 
-            displayViewModel = new EmulatorDisplayViewModel(uiDispatcher, pauseHandler, sharedMouseData, loggerService);
+            EmulatorDisplayViewModel displayViewModel = new EmulatorDisplayViewModel(uiDispatcher, pauseHandler, sharedMouseData, loggerService);
             vgaFunctionality.VideoModeChanged += displayViewModel.OnVideoModeChanged;
 
-            inputEventHub = new(displayViewModel, displayViewModel);
+            inputEventHub = new(_emulatedClock, state, inputRecording, inputReplay, displayViewModel, displayViewModel);
 
             _gui = displayViewModel;
+            mainWindowServices = new MainWindowServices(mainWindow, uiDispatcher, hostStorageProvider,
+                textClipboard, displayViewModel, performanceViewModel, exceptionHandler);
         } else {
             HeadlessGui headlessGui = new HeadlessGui();
             _gui = headlessGui;
-            inputEventHub = new InputEventHub(headlessGui, headlessGui);
+            inputEventHub = new InputEventHub(_emulatedClock, state, inputRecording, inputReplay, headlessGui, headlessGui);
         }
+
+        InputReplayDriver inputReplayDriver = new(
+            inputReplay, configuration.ReplayInputBy, inputEventHub,
+            emulatorBreakpointsManager, emulationLoopScheduler);
 
         EmulationLoop emulationLoop = new(
             functionHandler, cfgCpu,
@@ -550,7 +617,7 @@ public class Spice86DependencyInjection : IDisposable {
         _vgaTimingThread = isSyncRendering
             ? null
             : new DeviceSchedulerThread(vgaScheduler, _emulatedClock, pauseHandler, "VGA Timing");
-        VgaCard vgaCard = new(_gui, vgaRenderer, loggerService);
+        VgaCard vgaCard = new(_gui, vgaRenderer, vgaIoPortHandler, vgaRenderer.VideoMemory, loggerService);
         vgaCard.SubscribeToEvents();
 
         if (loggerService.IsEnabled(LogLevel.Information)) {
@@ -560,19 +627,17 @@ public class Spice86DependencyInjection : IDisposable {
         Intel8042Controller intel8042Controller = new(
             state, ioPortDispatcher, a20Gate, dualPic, emulationLoopScheduler,
             configuration.FailOnUnhandledPort, loggerService, inputEventHub);
-        emulatorMcpServices.Intel8042Controller = intel8042Controller;
-        emulatorMcpServices.BiosKeyboardBuffer = biosKeyboardBuffer;
-        inputEventHub.KeyboardDevice = intel8042Controller.KeyboardDevice;
         BiosKeyboardInt9Handler biosKeyboardInt9Handler = new(memory, biosDataArea,
-            stack, state, cfgCpu, dualPic, systemBiosInt15Handler,
+            stack, state, serviceCallEvents, cfgCpu, dualPic, systemBiosInt15Handler,
             intel8042Controller, biosKeyboardBuffer, loggerService);
         Mouse mouse = new(state, sharedMouseData, dualPic,
             configuration.Mouse, loggerService, configuration.FailOnUnhandledPort, _emulatedClock, emulationLoopScheduler,
             inputEventHub);
         MouseDriver mouseDriver = new(state, sharedMouseData, memory, mouse,
             vgaFunctionality, loggerService,
+            discoveryQueue,
+            recordedRunFacts,
             inputEventHub);
-
         Joystick joystick = new(state, ioPortDispatcher,
             configuration.FailOnUnhandledPort, loggerService);
 
@@ -584,16 +649,10 @@ public class Spice86DependencyInjection : IDisposable {
             loggerService.LogInformation("Emulation loop created...");
         }
 
-        InterruptInstaller interruptInstaller =
-            new InterruptInstaller(interruptVectorTable, memoryAsmWriter, functionCatalogue,
-                loggerState,
-                dualPic.EnumerateHardwareInterruptVectorNumbers());
-        AssemblyRoutineInstaller assemblyRoutineInstaller =
-            new AssemblyRoutineInstaller(memoryAsmWriter, functionCatalogue);
-
         var dummyInt1CHandler = new DummyInt1CHandler();
 
-        BiosMouseInt74Handler? mouseIrq12Handler = null;
+        BiosMouseInt74Handler mouseIrq12Handler = new(dualPic, memory,
+            discoveryQueue);
         if (configuration.InitializeDOS is not false) {
             // Register the BIOS interrupt handlers
             interruptInstaller.InstallInterruptHandler(vgaBios);
@@ -609,12 +668,10 @@ public class Spice86DependencyInjection : IDisposable {
             interruptInstaller.InstallInterruptHandler(systemClockInt1AHandler);
             interruptInstaller.InstallInterruptHandler(systemBiosInt13Handler);
             interruptInstaller.InstallInterruptHandler(rtcInt70Handler);
-            mouseIrq12Handler = new BiosMouseInt74Handler(dualPic, memory);
             interruptInstaller.InstallInterruptHandler(mouseIrq12Handler);
             InstallDefaultInterruptHandlers(interruptInstaller, dualPic, biosDataArea, loggerService);
         }
 
-        emulatorMcpServices.Intel8042Controller = intel8042Controller;
         emulatorMcpServices.InputEventHub = inputEventHub;
         emulatorMcpServices.SoundBlaster = soundBlaster;
         emulatorMcpServices.Opl3Fm = opl;
@@ -628,18 +685,14 @@ public class Spice86DependencyInjection : IDisposable {
 
         IDiscSwapper? capturedDiscSwapper = null;
         DrivesMenuViewModel? capturedDrivesMenuViewModel = null;
-        if (displayViewModel != null) {
-            if (dos is IDiscSwapper discSwapper) {
-                capturedDiscSwapper = discSwapper;
-            }
-            if (hostStorageProvider != null) {
-                DrivesMenuViewModel drivesMenuViewModel = new(
-                    dos, dos, dos,
-                    hostStorageProvider, new NullDriveEventNotifier(), driveActivityNotifier,
-                    dos, dos);
-                drivesMenuViewModel.StartPolling();
-                capturedDrivesMenuViewModel = drivesMenuViewModel;
-            }
+        if (mainWindowServices is not null) {
+            capturedDiscSwapper = dos;
+            DrivesMenuViewModel drivesMenuViewModel = new(
+                dos, dos, dos,
+                mainWindowServices.HostStorageProvider, new NullDriveEventNotifier(), driveActivityNotifier,
+                dos, dos);
+            drivesMenuViewModel.StartPolling();
+            capturedDrivesMenuViewModel = drivesMenuViewModel;
         }
 
         if (configuration.InitializeDOS is not false) {
@@ -652,6 +705,7 @@ public class Spice86DependencyInjection : IDisposable {
             interruptInstaller.InstallInterruptHandler(dos.DosInt2FHandler);
             interruptInstaller.InstallInterruptHandler(dos.DosInt25Handler);
             interruptInstaller.InstallInterruptHandler(dos.DosInt26Handler);
+            interruptInstaller.InstallInterruptHandler(dos.DosInt27Handler);
             interruptInstaller.InstallInterruptHandler(dos.DosInt28Handler);
             interruptInstaller.InstallInterruptHandler(dos.DosInt2aHandler);
             if (dos.Ems is not null) {
@@ -659,12 +713,19 @@ public class Spice86DependencyInjection : IDisposable {
             }
 
             var mouseInt33Handler = new MouseInt33Handler(memory,
-                cfgCpu, stack, state, loggerService, mouseDriver);
+                cfgCpu, stack, state, serviceCallEvents, loggerService, mouseDriver);
             interruptInstaller.InstallInterruptHandler(mouseInt33Handler);
 
             SegmentedAddress mouseDriverAddress =
                 assemblyRoutineInstaller.InstallAssemblyRoutine(mouseDriver, "provided_mouse_driver");
-            mouseIrq12Handler?.SetMouseDriverAddress(mouseDriverAddress);
+            // The assembler writes the driver's initial pointer directly, without a switcher notification.
+            if (mouseDriver.CurrentCall is { } driverCall) {
+                discoveryQueue.RegisterCallTarget(driverCall.CallSite, driverCall.Target);
+            }
+            // External IRQs may never fire. Queue their roots before connecting IRQ 12 to
+            // the driver. Exploration of that edge supplies the call site registered above.
+            discoveryQueue.QueueKnownSafeHandlers(installedInterruptHandlers.HardwareAddresses);
+            mouseIrq12Handler.SetMouseDriverAddress(mouseDriverAddress);
         }
 
         if (loggerService.IsEnabled(LogLevel.Information)) {
@@ -684,7 +745,8 @@ public class Spice86DependencyInjection : IDisposable {
             vgaCard, videoState, vgaIoPortHandler,
             vgaRenderer, vgaBios, vgaRom,
             dmaSystem, opl, mixer, mouse, mouseDriver,
-            vgaFunctionality, pauseHandler, inputEventHub, emulationLoopScheduler);
+            vgaFunctionality, pauseHandler, inputEventHub, emulationLoopScheduler,
+            installedInterruptHandlers);
 
         if (loggerService.IsEnabled(LogLevel.Information)) {
             loggerService.LogInformation("Machine created...");
@@ -713,14 +775,14 @@ public class Spice86DependencyInjection : IDisposable {
 
         ProgramLoadOptions programLoadOptions = RuntimeOptionsMapper.ToProgramLoadOptions(configuration, dosRuntimeState);
         ProgramBootstrapper programBootstrapper = new ProgramBootstrapper(
-            programLoadOptions, memory, state, dos.DosInt21Handler, loggerService);
+            programLoadOptions, memory, state, dos.DosInt21Handler, loadedImageRegistry, loggerService);
         ExecutionPolicyOptions executionPolicyOptions = RuntimeOptionsMapper.ToExecutionPolicyOptions(configuration);
         ExecutionPolicy executionPolicy = new ExecutionPolicy(
             executionPolicyOptions, memory, cfgCpu, state, pauseHandler,
             emulatorBreakpointsManager, emulationLoop, emulatorStateSerializer, loggerService);
         ProgramExecutor createdProgramExecutor = new(
             programBootstrapper, executionPolicy, emulationLoop,
-            emulatorStateSerializer, shutdownCoordinator, loggerService);
+            emulatorStateSerializer, shutdownCoordinator, inputReplayDriver, loggerService);
 
         if (loggerService.IsEnabled(LogLevel.Information)) {
             loggerService.LogInformation("Program executor created...");
@@ -732,19 +794,7 @@ public class Spice86DependencyInjection : IDisposable {
         // stored bytes, so it does not depend on the program image already being loaded in memory; that
         // image only matters later, when resumed execution memory-matches a reloaded node.
         ReloadCfgGraphIfRequested(configuration, emulationStateDataReader, cfgCpu, state,
-            cfgNodeExecutionCompiler, loggerService, cfgIdAllocator);
-
-        // Seed emulator-installed hardware interrupt (external event) handlers for speculative
-        // exploration and register them as CFG generation roots. The addresses were captured at
-        // install time (see InterruptInstaller), so this only needs to run after CFG reload (so any
-        // previously indexed nodes are present). External-event handlers fire with nondeterministic
-        // timing and may never be reached from the program's observed entry points during discovery,
-        // so without this they would be absent from generated code and generated execution would fail
-        // when the PIC delivers their vector.
-        if (configuration.InitializeDOS is not false) {
-            cfgCpu.ExecutionContextManager.SeedKnownSafeHandlersAndRegisterEntryPoints(
-                interruptInstaller.InstalledHardwareInterruptHandlerAddresses);
-        }
+            cfgNodeExecutionCompiler, loggerService, cfgIdAllocator, changedMemoryMap, recordedRunFacts);
 
         McpHttpHost? mcpHttpTransport = null;
 
@@ -761,9 +811,9 @@ public class Spice86DependencyInjection : IDisposable {
             try {
                 mcpHttpTransport.Start(emulatorMcpServices, configuration.McpHttpPort, additionalToolAssemblies, additionalMcpServices);
                 if (loggerService.IsEnabled(LogLevel.Information)) {
-                    loggerService.LogInformation("MCP HTTP transport started on port {Port}", configuration.McpHttpPort);
+                    loggerService.LogInformation("MCP HTTP transport started on port {Port}", mcpHttpTransport.Port);
                 }
-            } catch (InvalidOperationException ex) {
+            } catch (Exception ex) when (ex is InvalidOperationException or IOException) {
                 loggerService.LogWarning(ex, "Failed to configure MCP HTTP transport on port {Port}; MCP HTTP will be unavailable", configuration.McpHttpPort);
                 mcpHttpTransport.Stop();
                 mcpHttpTransport = null;
@@ -779,29 +829,32 @@ public class Spice86DependencyInjection : IDisposable {
         ProgramExecutor = createdProgramExecutor;
         McpServices = emulatorMcpServices;
         _mcpHttpTransport = mcpHttpTransport;
+        pauseHandler.Pausing += () => inputEventHub.ReleaseAllKeys();
 
-        if (mainWindow != null && uiDispatcher != null &&
-            hostStorageProvider != null && textClipboard != null
-            && displayViewModel != null && performanceViewModel != null && exceptionHandler != null) {
+        if (mainWindowServices is not null) {
+            _dumpProgressUiService = new DumpProgressUiService(
+                dumpProgressReporter, mainWindowServices.UiDispatcher, mainWindowServices.Window);
             EmulatorSession session = new EmulatorSession(
-                createdProgramExecutor, uiDispatcher, exceptionHandler, loggerService);
+                createdProgramExecutor, mainWindowServices.UiDispatcher, mainWindowServices.ExceptionHandler,
+                loggerService);
             McpStatusViewModel mcpStatusViewModel = new McpStatusViewModel(
                 emulatorMcpServices, configuration.McpHttpPort);
 
-            mainWindowViewModel = new MainWindowViewModel(
-                displayViewModel, session, performanceViewModel, mcpStatusViewModel,
+            MainWindowViewModel mainWindowViewModel = new MainWindowViewModel(
+                mainWindowServices.DisplayViewModel, session, mainWindowServices.PerformanceViewModel,
+                mcpStatusViewModel,
                 capturedDrivesMenuViewModel, capturedDiscSwapper,
-                configuration, uiDispatcher, textClipboard, loggerState, pauseHandler,
-                pitTimer, cyclesLimiter, hostStorageProvider, dos.ProcessManager);
-        }
+                configuration, mainWindowServices.UiDispatcher, mainWindowServices.TextClipboard, loggerState,
+                pauseHandler,
+                inputEventHub, cyclesLimiter, mainWindowServices.HostStorageProvider, dos.ProcessManager,
+                manualDumpRunner, loggerService);
 
-        if (mainWindow != null && uiDispatcher != null &&
-            hostStorageProvider != null && textClipboard != null && mainWindowViewModel != null) {
             mainWindowViewModel.OnWindowDeactivated = () => inputEventHub.ReleaseAllKeys();
             IMessenger messenger = WeakReferenceMessenger.Default;
 
             BreakpointsTabPlugin breakpointsTabPlugin = new(state, pauseHandler, messenger,
-                emulatorBreakpointsManager, uiDispatcher, textClipboard, memory);
+                emulatorBreakpointsManager, mainWindowServices.UiDispatcher, mainWindowServices.TextClipboard,
+                memory);
             breakpointsTabPlugin.Register(_debuggerTabRegistry);
 
             BreakpointsViewModel breakpointsViewModel = _debuggerTabRegistry.Get<BreakpointsViewModel>(DebuggerTabId.Breakpoints);
@@ -809,21 +862,22 @@ public class Spice86DependencyInjection : IDisposable {
 
             DisassemblyTabPlugin disassemblyTabPlugin = new(emulatorBreakpointsManager, memory,
                 state, functionCatalogue.FunctionInformations, breakpointsViewModel, pauseHandler,
-                uiDispatcher, messenger, textClipboard, loggerService);
+                mainWindowServices.UiDispatcher, messenger, mainWindowServices.TextClipboard, loggerService);
             disassemblyTabPlugin.Register(_debuggerTabRegistry);
 
             DevicesTabPlugin devicesTabPlugin = new(videoState.DacRegisters.ArgbPalette,
-                uiDispatcher, vgaRenderer, videoState, vgaTimingEngine, hostStorageProvider, midiDevice);
+                mainWindowServices.UiDispatcher, vgaRenderer, videoState, vgaTimingEngine,
+                mainWindowServices.HostStorageProvider, midiDevice);
             devicesTabPlugin.Register(_debuggerTabRegistry);
 
             DosTabPlugin dosTabPlugin = new(dos.MemoryManager, dos.Ems, dos.Xms,
                 dos.DosSwappableDataArea, memory, pauseHandler);
             dosTabPlugin.Register(_debuggerTabRegistry);
 
-            CpuTabPlugin cpuTabPlugin = new(state, memory, pauseHandler, uiDispatcher);
+            CpuTabPlugin cpuTabPlugin = new(state, memory, pauseHandler, mainWindowServices.UiDispatcher);
             cpuTabPlugin.Register(_debuggerTabRegistry);
 
-            CfgCpuTabPlugin cfgCpuTabPlugin = new(uiDispatcher,
+            CfgCpuTabPlugin cfgCpuTabPlugin = new(mainWindowServices.UiDispatcher,
                 cfgCpu.ExecutionContextManager, pauseHandler, nodeToString, asmRenderingConfig,
                 cfgBlockGraphExporter);
             cfgCpuTabPlugin.Register(_debuggerTabRegistry);
@@ -832,12 +886,14 @@ public class Spice86DependencyInjection : IDisposable {
                 state, loggerService, pauseHandler);
 
             MemoryTabPlugin memoryTabPlugin = new(memory, memoryDataExporter, state, stack,
-                breakpointsViewModel, pauseHandler, messenger, uiDispatcher,
-                textClipboard, hostStorageProvider, structureViewModelFactory, dos.Ems, dos.Xms);
+                breakpointsViewModel, pauseHandler, messenger, mainWindowServices.UiDispatcher,
+                mainWindowServices.TextClipboard, mainWindowServices.HostStorageProvider,
+                structureViewModelFactory, dos.Ems, dos.Xms);
             memoryTabPlugin.Register(_debuggerTabRegistry);
 
             DebugWindowViewModel debugWindowViewModel = new(
-                WeakReferenceMessenger.Default, uiDispatcher, pauseHandler, _debuggerTabRegistry);
+                WeakReferenceMessenger.Default, mainWindowServices.UiDispatcher, pauseHandler,
+                _debuggerTabRegistry);
 
             SoftwareMixerViewModel mixerViewModel = new(mixer, soundBlaster, opl);
 
@@ -847,11 +903,17 @@ public class Spice86DependencyInjection : IDisposable {
                 Application.Current.Resources[nameof(SoftwareMixerViewModel)] =
                     mixerViewModel;
                 Application.Current.Resources[nameof(McpStatusViewModel)] =
-                    mainWindowViewModel?.McpStatusViewModel;
+                    mainWindowViewModel.McpStatusViewModel;
             }
-            mainWindow.DataContext = mainWindowViewModel;
+            mainWindowServices.Window.DataContext = mainWindowViewModel;
         }
     }
+
+    /// <summary>The UI-only services built together when a <see cref="MainWindow"/> exists.</summary>
+    private sealed record MainWindowServices(MainWindow Window, UIDispatcher UiDispatcher,
+        HostStorageProvider HostStorageProvider, TextClipboard TextClipboard,
+        EmulatorDisplayViewModel DisplayViewModel, PerformanceViewModel PerformanceViewModel,
+        IExceptionHandler ExceptionHandler);
 
     private readonly byte[] _defaultIrqs = [3, 4, 5, 7, 10, 11];
 
@@ -894,7 +956,9 @@ public class Spice86DependencyInjection : IDisposable {
 
     private static void ReloadCfgGraphIfRequested(Configuration configuration,
         EmulationStateDataReader emulationStateDataReader, CfgCpu cfgCpu, State state,
-        CfgNodeExecutionCompiler cfgNodeExecutionCompiler, ILogger loggerService, SequentialIdAllocator cfgIdAllocator) {
+        CfgNodeExecutionCompiler cfgNodeExecutionCompiler, ILogger loggerService,
+        SequentialIdAllocator cfgIdAllocator, ChangedMemoryMap changedMemoryMap,
+        RecordedRunFacts recordedRunFacts) {
         if (!configuration.ReloadCfgGraph) {
             return;
         }
@@ -902,7 +966,10 @@ public class Spice86DependencyInjection : IDisposable {
         if (reloadDump == null) {
             return;
         }
-        new CfgGraphReloader(cfgCpu, state, cfgNodeExecutionCompiler, cfgIdAllocator).Reload(reloadDump);
+        new CfgGraphReloader(cfgCpu, state, cfgNodeExecutionCompiler, cfgIdAllocator, recordedRunFacts).Reload(reloadDump);
+        if (reloadDump.WatchedAreas is not null || reloadDump.ChangedRanges is not null) {
+            changedMemoryMap.Restore(ChangedMemorySnapshot.FromReloadDump(reloadDump));
+        }
         if (loggerService.IsEnabled(LogLevel.Information)) {
             loggerService.LogInformation("CFG graph reloaded from dump...");
         }
@@ -963,7 +1030,11 @@ public class Spice86DependencyInjection : IDisposable {
     private void Dispose(bool disposing) {
         if (!_disposed) {
             if (disposing) {
+                // Release host files DOS still has open so they can be deleted on Windows.
+                Machine.Dos.FileManager.CloseAllOpenFiles();
+
                 _debuggerTabRegistry.Dispose();
+                _dumpProgressUiService?.Dispose();
                 _mcpHttpTransport?.Stop();
 
                 ProgramExecutor.Dispose();

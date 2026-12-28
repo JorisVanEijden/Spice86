@@ -10,6 +10,13 @@ using Spice86.Shared.Emulator.Memory;
 /// </summary>
 public interface IVgaFunctionality {
     /// <summary>
+    ///     Observer notified of every character written to the console through any character
+    ///     output service. Defaults to a <see cref="NullConsoleOutputObserver"/> that records
+    ///     nothing.
+    /// </summary>
+    IConsoleOutputObserver OutputObserver { get; set; }
+
+    /// <summary>
     ///     Write a text string to the screen at the current cursor position and page.
     /// </summary>
     /// <param name="text">The text string to print on the screen.</param>
@@ -33,6 +40,16 @@ public interface IVgaFunctionality {
     /// <param name="register">Which of the 16 palette entries to write</param>
     /// <param name="value">The value to write</param>
     void SetEgaPaletteRegister(byte register, byte value);
+
+    /// <summary>
+    ///     EGA Raster Image Library (RIL): writes a video controller register.
+    ///     <paramref name="portSelection"/> selects the controller, <paramref name="register"/> is
+    ///     the index and <paramref name="value"/> the value to write.
+    /// </summary>
+    /// <param name="register">The register index to write</param>
+    /// <param name="value">The value to write</param>
+    /// <param name="portSelection">The controller selection (DX on INT 10h AH=F1h)</param>
+    void EgaRilWriteRegister(byte register, byte value, ushort portSelection);
 
     /// <summary>
     ///     Set the overscan / border color.
@@ -390,4 +407,15 @@ public interface IVgaFunctionality {
     ///    Notifies when the video mode has changed.
     /// </summary>
     event EventHandler<VideoModeChangedEventArgs> VideoModeChanged;
+
+    /// <summary>
+    ///     Gets the 64 KiB bank of video memory that the CPU sees at the start of the graphics segment.
+    /// </summary>
+    byte GetWindowBank();
+
+    /// <summary>
+    ///     Selects the 64 KiB bank of video memory that the CPU sees at the start of the graphics segment.
+    /// </summary>
+    /// <returns><see langword="false"/>, without a change, when the current mode has no such bank.</returns>
+    bool TrySetWindowBank(ushort bank);
 }

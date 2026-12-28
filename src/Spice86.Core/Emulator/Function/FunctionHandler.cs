@@ -6,7 +6,9 @@ using Microsoft.Extensions.Logging;
 
 using Spice86.Core.Emulator.CPU;
 using Spice86.Core.Emulator.CPU.CfgCpu.ParsedInstruction;
+using Spice86.Core.Emulator.CPU.Exceptions;
 using Spice86.Core.Emulator.Memory;
+using Spice86.Core.Emulator.Memory.Mmu;
 using Spice86.Shared.Emulator.Errors;
 using Spice86.Shared.Emulator.Memory;
 using Spice86.Shared.Utils;
@@ -81,8 +83,8 @@ public class FunctionHandler {
     /// <param name="name">Name to give to the function.</param>
     public void Call(CallType callType, SegmentedAddress entryAddress, SegmentedAddress? expectedReturnAddress, CfgInstruction? call, string? name) {
         FunctionInformation currentFunction = _functionCatalogue.GetOrCreateFunctionInformation(entryAddress, name);
-        if (UseCodeOverride && currentFunction.FunctionOverride is { } functionOverride) {
-            OverrideUntilControlReturnsToInterpreter(currentFunction, functionOverride, expectedReturnAddress);
+        if (UseCodeOverride && currentFunction.FunctionOverride is not null) {
+            OverrideUntilControlReturnsToInterpreter(currentFunction, expectedReturnAddress);
             // No need to register the function call, no associated ret was executed.
             return;
         }
@@ -127,23 +129,25 @@ public class FunctionHandler {
     /// <param name="returnCallType">The type of the return call.</param>
     /// <returns>The return address of the specified call type from the machine stack without removing it.</returns>
     public SegmentedAddress? PeekReturnAddressOnMachineStack(CallType returnCallType) {
-        return PeekReturnAddressOnMachineStack(returnCallType, _state.StackPhysicalAddress);
+        return PeekReturnAddressOnMachineStack(returnCallType, CurrentStackAddress);
     }
 
     /// <summary>
-    /// Returns the return address of the specified call type from the machine stack at the specified physical address without removing it.
+    /// Returns the return address of the specified call type from the machine stack at the specified address without removing it.
+    /// Reads the bytes a return reads there: offsets wrap at the end of the stack segment. Does not check
+    /// the segment limit, so it raises no CPU fault where the return would.
     /// </summary>
     /// <param name="returnCallType">The calling convention.</param>
-    /// <param name="stackPhysicalAddress">The physical address of the stack.</param>
-    /// <returns>The return address of the specified call type from the machine stack at the specified physical address without removing it.</returns>
-    public SegmentedAddress? PeekReturnAddressOnMachineStack(CallType returnCallType, uint stackPhysicalAddress) {
+    /// <param name="stackAddress">The address of the top of the stack.</param>
+    /// <returns>The return address of the specified call type from the machine stack at the specified address without removing it.</returns>
+    public SegmentedAddress? PeekReturnAddressOnMachineStack(CallType returnCallType, SegmentedAddress stackAddress) {
         IMemory memory = _memory;
         // for NEAR32 and FAR32, return address is 4 bytes but in real mode we only care about the first 2
         return returnCallType switch {
-            CallType.NEAR16 => new SegmentedAddress(_state.CS, memory.UInt16[stackPhysicalAddress]),
-            CallType.NEAR32 => new SegmentedAddress(_state.CS, (ushort)memory.UInt32[stackPhysicalAddress]),
-            CallType.FAR16 or CallType.INTERRUPT or CallType.EXTERNAL_INTERRUPT => memory.SegmentedAddress16[stackPhysicalAddress],
-            CallType.FAR32 => memory.SegmentedAddress32[stackPhysicalAddress].ToSegmentedAddress(),
+            CallType.NEAR16 => new SegmentedAddress(_state.CS, memory.UInt16.ReadSegmented(stackAddress.Segment, stackAddress.Offset)),
+            CallType.NEAR32 => new SegmentedAddress(_state.CS, (ushort)memory.UInt32.ReadSegmented(stackAddress.Segment, stackAddress.Offset)),
+            CallType.FAR16 or CallType.INTERRUPT or CallType.EXTERNAL_INTERRUPT => memory.SegmentedAddress16.ReadSegmented(stackAddress.Segment, stackAddress.Offset),
+            CallType.FAR32 or CallType.INTERRUPT32 => memory.SegmentedAddress32.ReadSegmented(stackAddress.Segment, stackAddress.Offset).ToSegmentedAddress(),
             CallType.MACHINE => null,
             _ => throw new ArgumentOutOfRangeException(nameof(returnCallType), returnCallType, "Unknown CallType")
         };
@@ -165,11 +169,16 @@ public class FunctionHandler {
     /// </summary>
     /// <param name="returnCallType">The calling convention.</param>
     /// <param name="ret">The instruction that initiated this return.</param>
+    /// <exception cref="CpuStackSegmentFaultException">The return frame is not inside the stack segment. The
+    /// return faults the same way, so no tracked call has returned.</exception>
     public void Ret(CallType returnCallType, CfgInstruction? ret) {
         FunctionCall? currentFunctionCallOrNull = CurrentFunctionCall;
         if (currentFunctionCallOrNull == null) {
             if (_loggerService.IsEnabled(LogLevel.Warning)) {
                 _loggerService.LogWarning("Returning but no call was done before!!. Instruction is {Instruction}", ret);
+            }
+            if (TryReadReturnAddress(returnCallType, out SegmentedAddress? jumpTarget)) {
+                RecordReturnJump(ret, jumpTarget);
             }
             return;
         }
@@ -182,30 +191,108 @@ public class FunctionHandler {
             return;
         }
 
-        SegmentedAddress? actualReturnAddress = PeekReturnAddressOnMachineStack(returnCallType);
-        FunctionCallStackMatch? returnMatch = _callerStack.FindReturnMatch(actualReturnAddress);
-        if (returnMatch == null) {
-            if (ret is not null && ret.IsReturn) {
-                ret.CurrentCorrespondingCallInstruction = currentFunctionCall.Initiator;
-            }
-            HandleReturn(returnCallType, currentFunctionCall, false, actualReturnAddress);
+        if (!TryReadReturnAddress(returnCallType, out SegmentedAddress? actualReturnAddress)) {
+            return;
+        }
+        if (actualReturnAddress != null && actualReturnAddress.Equals(currentFunctionCall.ExpectedReturnAddress)) {
+            SetCorrespondingCall(ret, currentFunctionCall.Initiator, InstructionSuccessorType.CallToReturn);
+            HandleReturn(returnCallType, currentFunctionCall, true, true, actualReturnAddress);
+            _callerStack.TryPop(out _);
             LogVerboseReturn(returnCallType, currentFunctionCall);
             return;
         }
 
-        FunctionCallStackMatch nonNullReturnMatch = returnMatch.Value;
-        bool returnAddressAlignedWithCallStack = nonNullReturnMatch.IsTop;
-        FunctionCall functionCallToRecord = returnAddressAlignedWithCallStack
-            ? nonNullReturnMatch.FunctionCall
-            : currentFunctionCall;
-        if (ret is not null && ret.IsReturn) {
-            // Register the call instruction that probably caused this return
-            ret.CurrentCorrespondingCallInstruction = functionCallToRecord.Initiator;
+        FunctionCallStackMatch? stackMatch = _callerStack.FindStackMatch(CurrentStackAddress);
+        if (stackMatch is { } foundByStack) {
+            FunctionCall matchedCall = foundByStack.FunctionCall;
+            // A fault frame pushes the faulting instruction as its expected return, so the return
+            // landing on the initiator's next-in-memory address is still an aligned continuation.
+            bool stackMatchedAligned = actualReturnAddress != null &&
+                (actualReturnAddress.Equals(matchedCall.ExpectedReturnAddress) ||
+                 actualReturnAddress.Equals(matchedCall.Initiator?.NextInMemoryAddress32.ToSegmentedAddress()));
+            SetCorrespondingCall(ret, matchedCall.Initiator,
+                stackMatchedAligned ? InstructionSuccessorType.CallToReturn : InstructionSuccessorType.CallToRedirectedReturn);
+            if (!stackMatchedAligned && actualReturnAddress != null && _loggerService.IsEnabled(LogLevel.Debug)) {
+                _loggerService.LogDebug(
+                    "Redirected return of the call expecting {ExpectedReturn} to {ActualReturn}: the stack matched the call's frame",
+                    matchedCall.ExpectedReturnAddress, actualReturnAddress);
+            }
+            HandleReturn(returnCallType, matchedCall, stackMatchedAligned, false, actualReturnAddress);
+            _callerStack.PopThrough(foundByStack);
+            LogVerboseReturn(returnCallType, matchedCall);
+            return;
         }
 
-        HandleReturn(returnCallType, functionCallToRecord, returnAddressAlignedWithCallStack, actualReturnAddress);
-        _callerStack.PopThrough(nonNullReturnMatch);
-        LogVerboseReturn(returnCallType, functionCallToRecord);
+        FunctionCallStackMatch? returnMatch = _callerStack.FindReturnMatch(actualReturnAddress, CurrentStackAddress);
+        if (returnMatch is { } deeperMatch) {
+            SetCorrespondingCall(ret, currentFunctionCall.Initiator, InstructionSuccessorType.CallToMisalignedReturn);
+            HandleReturn(returnCallType, currentFunctionCall, false, true, actualReturnAddress);
+            _callerStack.PopThrough(deeperMatch);
+            LogVerboseReturn(returnCallType, currentFunctionCall);
+            return;
+        }
+
+        RecordReturnJump(ret, actualReturnAddress);
+        HandleReturn(returnCallType, currentFunctionCall, false, true, actualReturnAddress);
+        LogVerboseReturn(returnCallType, currentFunctionCall);
+    }
+
+    /// <summary>
+    /// Reads the return address with the checks of the return instruction, in the same order, so that a return that
+    /// faults changes no tracking. A frame outside the stack segment faults here as it does in the instruction.
+    /// </summary>
+    /// <returns>False when the instruction will fault because EIP is above the code segment limit.</returns>
+    private bool TryReadReturnAddress(CallType returnCallType, out SegmentedAddress? returnAddress) {
+        ushort ss = _state.SS;
+        ushort sp = _state.SP;
+        returnAddress = null;
+        if (returnCallType is CallType.NEAR32 or CallType.FAR32 or CallType.INTERRUPT32
+            && _memory.UInt32[ss, sp, SegmentAccessKind.Stack] > ushort.MaxValue) {
+            return false;
+        }
+        switch (returnCallType) {
+            case CallType.NEAR16:
+            case CallType.NEAR32:
+                returnAddress = new SegmentedAddress(_state.CS, _memory.UInt16[ss, sp, SegmentAccessKind.Stack]);
+                break;
+            case CallType.FAR16:
+                returnAddress = _memory.SegmentedAddress16[ss, sp, SegmentAccessKind.Stack];
+                break;
+            case CallType.FAR32:
+                returnAddress = _memory.SegmentedAddress32[ss, sp, SegmentAccessKind.Stack].ToSegmentedAddress();
+                break;
+            case CallType.INTERRUPT:
+            case CallType.EXTERNAL_INTERRUPT:
+                // iret pops IP, CS and FLAGS one by one, so the frame can wrap between them.
+                returnAddress = new SegmentedAddress(
+                    _memory.UInt16[ss, (ushort)(sp + 2), SegmentAccessKind.Stack], _memory.UInt16[ss, sp, SegmentAccessKind.Stack]);
+                _ = _memory.UInt16[ss, (ushort)(sp + 4), SegmentAccessKind.Stack];
+                break;
+            case CallType.INTERRUPT32:
+                returnAddress = _memory.SegmentedAddress32[ss, sp, SegmentAccessKind.Stack].ToSegmentedAddress();
+                _ = _memory.UInt32[ss, (ushort)(sp + 8), SegmentAccessKind.Stack];
+                break;
+            case CallType.MACHINE:
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(returnCallType), returnCallType, "Unknown CallType");
+        }
+        return true;
+    }
+
+    private static void SetCorrespondingCall(CfgInstruction? ret, CfgInstruction? call, InstructionSuccessorType type) {
+        if (ret is not null && ret.IsReturn) {
+            ret.CurrentCorrespondingCall = call is null ? null : new CorrespondingCall(call, type);
+        }
+    }
+
+    private static void RecordReturnJump(CfgInstruction? ret, SegmentedAddress? target) {
+        if (ret is not null && ret.IsReturn) {
+            ret.CurrentCorrespondingCall = null;
+            if (target is not null) {
+                ret.ReturnJumpTargets.Add(target.Value);
+            }
+        }
     }
 
     private void LogVerboseReturn(CallType returnCallType, FunctionCall currentFunctionCall) {
@@ -224,61 +311,59 @@ public class FunctionHandler {
     /// activation unconditionally: the interpreter continues at the CS:IP its action left, including the
     /// override's own address. A strict override, which generated code registers through
     /// <see cref="FunctionInformation.ForbidsInterpreterFallback"/>, owns the complete control flow of its
-    /// code, so <see cref="RunOverrideChain"/> keeps dispatching until control reaches another override or
-    /// the call's expected return address. A stopped machine ends the dispatch, and a non-matching unwind,
-    /// or an unwind with no expected return address, propagates.
+    /// code, so <see cref="RunOverrideChain"/> keeps dispatching until control reaches the call's expected
+    /// return address. A stopped machine ends the dispatch, and a non-matching unwind, or an unwind with no
+    /// expected return address, propagates.
     /// </summary>
     /// <param name="initialFunction">The override the call itself entered.</param>
-    /// <param name="initialOverride">The code of the override the call itself entered.</param>
     /// <param name="expectedReturnAddress">Return address of the call, or null when the call defines none.</param>
     /// <exception cref="CallStackUnwindException">A strict override transferred control to an address with
     /// no override that is not the call's expected return address, so continuing would fall back to the
     /// interpreter.</exception>
     private void OverrideUntilControlReturnsToInterpreter(FunctionInformation initialFunction,
-        Func<int, Action> initialOverride, SegmentedAddress? expectedReturnAddress) {
+        SegmentedAddress? expectedReturnAddress) {
         InterpreterChainCaller caller = new(expectedReturnAddress);
-        if (caller.RunOverride(initialFunction, initialOverride)) {
+        if (caller.TryRunAtAddress(initialFunction.Address, initialFunction) == OverrideChainStepResult.CallEnded) {
             return;
         }
         RunOverrideChain(caller, initialFunction);
     }
 
     /// <summary>
-    /// Runs the overrides that control transfers land on until control reaches the call's expected return
-    /// address. Landing on an address that has no override and is not the expected return throws, because
-    /// continuing would let the interpreter run code that the override chain owns.
+    /// Runs overrides and detours until the call ends or the machine stops.
     /// </summary>
     /// <param name="caller">The code waiting for the chain.</param>
     /// <param name="lastRunOverride">The override whose activation started the chain, or null when the
     /// caller's own C# code did.</param>
-    /// <exception cref="CallStackUnwindException">Control landed on an address with no override that is not
-    /// the expected return address.</exception>
+    /// <exception cref="CallStackUnwindException">The call cannot return or run code at the current address.</exception>
     internal void RunOverrideChain(IOverrideChainCaller caller, FunctionInformation? lastRunOverride) {
         while (true) {
             if (!_state.IsRunning) {
                 caller.OnMachineStopped();
                 return;
             }
-            SegmentedAddress landedAddress = _state.IpSegmentedAddress;
-            bool atExpectedReturn = caller.ExpectedReturnAddress is { } expectedReturn && landedAddress == expectedReturn;
-            if (atExpectedReturn && caller.ContinuesAtExpectedReturn) {
-                return;
-            }
-            if (FindOverride(landedAddress) is { FunctionOverride: { } nextOverride } next) {
-                if (caller.RunOverride(next, nextOverride)) {
-                    return;
-                }
-                lastRunOverride = next;
-                continue;
-            }
+            SegmentedAddress currentAddress = _state.IpSegmentedAddress;
+            bool atExpectedReturn = caller.ExpectedReturnAddress is { } expectedReturn && currentAddress == expectedReturn;
             if (atExpectedReturn) {
                 return;
+            }
+            if (caller.AcceptsRedirectedReturn(currentAddress, _state.StackPhysicalAddress)) {
+                return;
+            }
+            FunctionInformation? registered = FindOverride(currentAddress);
+            OverrideChainStepResult result = caller.TryRunAtAddress(currentAddress, registered);
+            if (result == OverrideChainStepResult.CallEnded) {
+                return;
+            }
+            if (result == OverrideChainStepResult.Ran) {
+                lastRunOverride = registered ?? lastRunOverride;
+                continue;
             }
             string origin = lastRunOverride is null
                 ? $"The call expecting to return to {caller.ExpectedReturnAddress}"
                 : $"Override of {lastRunOverride}";
-            throw new CallStackUnwindException(landedAddress,
-                $"{origin} transferred control to {landedAddress} but there is no C# override at {landedAddress} " +
+            throw new CallStackUnwindException(currentAddress,
+                $"{origin} transferred control to {currentAddress} but there is no C# override at {currentAddress} " +
                 "and it is not the call's expected return address. Refusing to fall back to the interpreter.");
         }
     }
@@ -297,7 +382,7 @@ public class FunctionHandler {
     /// </summary>
     public bool UseCodeOverride { get; set; }
 
-    private void HandleReturn(CallType returnCallType, FunctionCall currentFunctionCall, bool returnAddressAlignedWithCallStack, SegmentedAddress? actualReturnAddress) {
+    private void HandleReturn(CallType returnCallType, FunctionCall currentFunctionCall, bool returnAddressAlignedWithCallStack, bool warnWhenUnaligned, SegmentedAddress? actualReturnAddress) {
         FunctionInformation? currentFunctionInformation = _functionCatalogue.GetFunctionInformation(currentFunctionCall);
         // Do not register functions when they are overriden
         if (currentFunctionInformation != null && !UseOverride(currentFunctionInformation)) {
@@ -307,7 +392,7 @@ public class FunctionHandler {
             if (returnAddressAlignedWithCallStack) {
                 currentFunctionInformation.AddReturn(currentFunctionReturn, addressToRecord);
             } else {
-                if (actualReturnAddress != null) {
+                if (warnWhenUnaligned && actualReturnAddress != null) {
                     LogUnalignedReturn(currentFunctionCall, currentFunctionInformation, returnCallType,
                         currentFunctionCall.ExpectedReturnAddress, actualReturnAddress.Value);
                 }
@@ -338,7 +423,7 @@ public class FunctionHandler {
         CallType callType = currentFunctionCall.CallType;
         SegmentedAddress stackAddressAfterCall = currentFunctionCall.StackAddressAfterCall;
         SegmentedAddress? returnAddressOnCallTimeStack =
-            PeekReturnAddressOnMachineStack(callType, stackAddressAfterCall.Linear);
+            PeekReturnAddressOnMachineStack(callType, stackAddressAfterCall);
         SegmentedAddress currentStackAddress = CurrentStackAddress;
         string additionalInformation = Environment.NewLine;
         if (!currentStackAddress.Equals(stackAddressAfterCall)) {
@@ -385,10 +470,17 @@ public class FunctionHandler {
         public SegmentedAddress? ExpectedReturnAddress => _expectedReturnAddress;
 
         /// <inheritdoc />
-        public bool ContinuesAtExpectedReturn => false;
+        public bool AcceptsRedirectedReturn(SegmentedAddress currentAddress, uint stackPhysicalAddress) => false;
 
         /// <inheritdoc />
-        public bool RunOverride(FunctionInformation function, Func<int, Action> functionOverride) {
+        public OverrideChainStepResult TryRunAtAddress(SegmentedAddress currentAddress, FunctionInformation? registeredOverride) {
+            if (registeredOverride is not { FunctionOverride: { } functionOverride }) {
+                return OverrideChainStepResult.NothingToRun;
+            }
+            return RunOverride(registeredOverride, functionOverride) ? OverrideChainStepResult.CallEnded : OverrideChainStepResult.Ran;
+        }
+
+        private bool RunOverride(FunctionInformation function, Func<int, Action> functionOverride) {
             try {
                 Action? returnAction = functionOverride.Invoke(0);
                 returnAction?.Invoke();

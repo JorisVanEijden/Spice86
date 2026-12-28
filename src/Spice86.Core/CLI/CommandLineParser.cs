@@ -1,5 +1,6 @@
 ﻿namespace Spice86.Core.CLI;
 
+using Spectre.Console;
 using Spectre.Console.Cli;
 
 using Spice86.Core.Emulator.Function;
@@ -7,7 +8,6 @@ using Spice86.Shared.Emulator.Errors;
 using Spice86.Shared.Utils;
 
 using System;
-using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Text.RegularExpressions;
@@ -19,17 +19,52 @@ public class CommandLineParser {
     private const string ExeArgsShortName = "-a";
     private const string ExeArgsLongName = "--ExeArgs";
 
+    // Options that must be followed by a value, mapped to the value name shown in error messages.
+    private static readonly Dictionary<string, string> OptionsRequiringValue = BuildOptionsRequiringValue();
+
+    private static Dictionary<string, string> BuildOptionsRequiringValue() {
+        Dictionary<string, string> options = new(StringComparer.Ordinal);
+        foreach (PropertyInfo property in typeof(Configuration).GetProperties()) {
+            CommandOptionAttribute? attribute = property.GetCustomAttribute<CommandOptionAttribute>();
+            if (attribute?.ValueName is null || attribute.ValueIsOptional) {
+                continue;
+            }
+            foreach (string longName in attribute.LongNames) {
+                options["--" + longName] = attribute.ValueName;
+            }
+            foreach (string shortName in attribute.ShortNames) {
+                options["-" + shortName] = attribute.ValueName;
+            }
+        }
+        return options;
+    }
+
+    /// <summary>
+    /// Default emulated clock start date and time used by <c>--ReproducibleRun</c> when <c>--ClockStartTime</c> is omitted.
+    /// </summary>
+    public static readonly DateTimeOffset ReproducibleRunClockStartTime = new(1993, 6, 1, 0, 0, 0, TimeSpan.Zero);
+
     /// <summary>
     /// Parses the command line into a <see cref="Configuration"/> object.
     /// </summary>
     /// <param name="args">The application command line arguments</param>
-    /// <returns>A <see cref="Configuration"/> object representing the command line arguments</returns>
-    /// <exception cref="UnreachableException">When the command line arguments are unrecognized.</exception>
+    /// <returns>A <see cref="Configuration"/> object representing the command line arguments, or null when an
+    /// option is unknown, a value is invalid or the executable is missing. Spectre.Console.Cli prints the error.</returns>
     public Configuration? ParseCommandLine(string[] args) {
         string[] reducedArgs = ProcessArgs(args, out string exeArgs);
 
+        // Work around spectreconsole/spectre.console.cli#82: an option missing its value is
+        // bound to __default_command under strict parsing instead of producing an error.
+        if (ReportMissingOptionValue(reducedArgs)) {
+            return null;
+        }
+
         SpectreConfigurationCommand.LastParsedConfiguration = null;
         CommandApp<SpectreConfigurationCommand> commandApp = new();
+        commandApp.Configure(config => {
+            config.UseStrictParsing();
+            config.ConfigureConsole(AnsiConsole.Console);
+        });
 
         int exitCode = commandApp.Run(reducedArgs);
         Configuration? initialConfig = SpectreConfigurationCommand.LastParsedConfiguration;
@@ -42,6 +77,7 @@ public class CommandLineParser {
         initialConfig.ExpectedChecksumValue = string.IsNullOrWhiteSpace(initialConfig.ExpectedChecksum) ? Array.Empty<byte>() : ConvertUtils.HexToByteArray(initialConfig.ExpectedChecksum);
         initialConfig.OverrideSupplier = ParseFunctionInformationSupplierClassName(initialConfig.OverrideSupplierClassName);
         initialConfig.ExeArgs = exeArgs;
+        ExpandReproducibleRun(initialConfig);
         if (initialConfig.Cycles != null) {
             initialConfig.InstructionTimeScale = null;
         }
@@ -49,6 +85,43 @@ public class CommandLineParser {
             initialConfig.CpuHeavyLog = true;
         }
         return initialConfig;
+    }
+
+    private static bool ReportMissingOptionValue(string[] args) {
+        for (int i = 0; i < args.Length && args[i] != "--"; i++) {
+            if (!OptionsRequiringValue.TryGetValue(args[i], out string? valueName)) {
+                continue;
+            }
+            if (i + 1 >= args.Length || IsOptionToken(args[i + 1])) {
+                AnsiConsole.MarkupLineInterpolated($"[red]Error:[/] Option '{args[i]}' requires a value <{valueName}>.");
+                return true;
+            }
+            i++;
+        }
+        return false;
+    }
+
+    private static bool IsOptionToken(string arg) {
+        // Spectre treats a dash followed by a digit as a value, even for strings like -2026-dumps.
+        return arg.StartsWith('-') && (arg.Length == 1 || !char.IsDigit(arg[1]));
+    }
+
+    private static void ExpandReproducibleRun(Configuration configuration) {
+        if (configuration.ReproducibleRun is not { } cyclesPerSecond) {
+            return;
+        }
+        if (configuration.InstructionTimeScale is not null) {
+            throw new UnrecoverableException("--ReproducibleRun cannot be combined with --InstructionTimeScale: it sets the instruction time scale.");
+        }
+        if (configuration.Cycles is not null) {
+            throw new UnrecoverableException("--ReproducibleRun cannot be combined with --Cycles: it sets the emulated clock speed.");
+        }
+        if (configuration.RenderingMode == RenderingMode.Async) {
+            throw new UnrecoverableException("--ReproducibleRun cannot be combined with --RenderingMode Async: it needs synchronous rendering.");
+        }
+        configuration.InstructionTimeScale = cyclesPerSecond;
+        configuration.RenderingMode = RenderingMode.Sync;
+        configuration.ClockStartTime ??= ReproducibleRunClockStartTime;
     }
 
     private static string[] ProcessArgs(string[] args, out string exeArgs) {
